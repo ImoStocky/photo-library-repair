@@ -23,7 +23,7 @@
 //     was created before the group's earliest EXIF capture time, is a
 //     conflict;
 //   - the stored name is the member name that most resembles an original
-//     camera file name.
+//     camera file name, with a suffix that matches the pixel file's format.
 //
 // Conflicts never drop a group: apply materializes them and records the
 // reason. Conflicts can still be settled through the Resolver interface
@@ -347,7 +347,7 @@ func ResolveGroup(imgs []Image, res Resolver) Plan {
 	plan.ResolvedBy = res.Name()
 	plan.PixelImageID = d.PixelImageID
 	plan.CaptureImageID = d.CaptureImageID
-	plan.StoredName = d.StoredName
+	plan.StoredName = WithKindExt(d.StoredName, imgs[indexof(imgs, d.PixelImageID)].Kind)
 	plan.PixelPhash = imgs[indexof(imgs, d.PixelImageID)].Phash
 	capIm = imgs[indexof(imgs, d.CaptureImageID)]
 	plan.CaptureTime = captureDisplay(capIm)
@@ -658,9 +658,74 @@ func extOf(name string) string {
 	return name[i:]
 }
 
+// KindExt is the canonical suffix for a sniffed image kind.
+func KindExt(kind string) string {
+	switch kind {
+	case "jpeg":
+		return ".jpg"
+	case "png":
+		return ".png"
+	case "gif":
+		return ".gif"
+	case "webp":
+		return ".webp"
+	case "tiff":
+		return ".tif"
+	case "heic":
+		return ".heic"
+	default:
+		return ""
+	}
+}
+
+// ExtMatchesKind reports whether ext is a suffix used for kind.
+// Comparison is case-insensitive, so ".JPEG" matches jpeg.
+func ExtMatchesKind(ext, kind string) bool {
+	switch strings.ToLower(ext) {
+	case ".jpg", ".jpeg":
+		return kind == "jpeg"
+	case ".png":
+		return kind == "png"
+	case ".gif":
+		return kind == "gif"
+	case ".webp":
+		return kind == "webp"
+	case ".tif", ".tiff":
+		return kind == "tiff"
+	case ".heic", ".heif":
+		return kind == "heic"
+	default:
+		return false
+	}
+}
+
+// WithKindExt returns name with a suffix that matches kind. A suffix that
+// already matches is kept, including ".jpeg" and ".tiff". An unknown kind
+// leaves name unchanged. A stem that already ends in the right suffix
+// (image003.jpg.png for a JPEG) drops the mismatched tail instead of
+// doubling it.
+func WithKindExt(name, kind string) string {
+	want := KindExt(kind)
+	if want == "" || name == "" {
+		return name
+	}
+	ext := extOf(name)
+	if ExtMatchesKind(ext, kind) {
+		return name
+	}
+	stem := name
+	if ext != "" {
+		stem = name[:len(name)-len(ext)]
+	}
+	if ExtMatchesKind(extOf(stem), kind) {
+		return stem
+	}
+	return stem + want
+}
+
 // pickName chooses the member name that most resembles an original file
 // name, breaking ties in favor of the pixel file's name, then
-// lexicographically for determinism.
+// lexicographically for determinism. The suffix is the pixel file's format.
 func pickName(imgs []Image, pixelID string) string {
 	best := 0
 	for i := 1; i < len(imgs); i++ {
@@ -684,5 +749,12 @@ func pickName(imgs []Image, pixelID string) string {
 			best = i
 		}
 	}
-	return imgs[best].Name
+	kind := ""
+	for _, im := range imgs {
+		if im.ID == pixelID {
+			kind = im.Kind
+			break
+		}
+	}
+	return WithKindExt(imgs[best].Name, kind)
 }

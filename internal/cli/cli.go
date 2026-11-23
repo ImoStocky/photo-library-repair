@@ -158,8 +158,9 @@ Commands:
             unless --no-model. model / mmproj may be set in YAML
             (top-level or classify.*); --model / --mmproj override YAML.
             Clears drop ledger rows and updates ledger paths for classify
-            moves in --db (default plr.db).
-            --flatten restores classified files to their pre-classify paths
+            and move rules in --db (default plr.db). action move tags the
+            file and files it under <dir>/<rule>/.
+            --flatten restores classified and moved files to their previous paths
             via classify-manifest.jsonl (no rules needed). --denied restores
             drops from denied-dir/manifest.jsonl (default <dir>/denied).
             --explain FILE prints per-rule match detail for one file.
@@ -412,6 +413,10 @@ func runFilter(args []string) int {
 
 	ctx := context.Background()
 	var classProg *progress.Reporter
+	if rs.HasMove || (rs.HasClassify && !*noModel) {
+		opts.ClassMover = &filter.ClassMover{Root: *dir, DryRun: *dryRun, Out: out}
+		defer opts.ClassMover.Close()
+	}
 	if rs.HasClassify && !*noModel {
 		var stop context.CancelFunc
 		ctx, stop = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -424,8 +429,6 @@ func runFilter(args []string) int {
 		}
 		defer closeFn()
 		opts.Classifier = vc
-		opts.ClassMover = &filter.ClassMover{Root: *dir, DryRun: *dryRun, Out: out}
-		defer opts.ClassMover.Close()
 		if proj != "" {
 			fmt.Printf("vision model %s (mmproj %s) loaded; classify enabled\n", vc.Name(), proj)
 		} else {
@@ -477,6 +480,24 @@ func runFilter(args []string) int {
 			return 1
 		}
 	}
+	moved := 0
+	if !*dryRun && len(rep.MoveRels) > 0 {
+		s, err := store.Open(*db)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "plr filter:", err)
+			return 1
+		}
+		pm := make([]apply.PathMove, len(rep.MoveRels))
+		for i, m := range rep.MoveRels {
+			pm[i] = apply.PathMove{From: m.FromRel, To: m.ToRel}
+		}
+		moved, err = apply.UpdateMovedOutputs(s, *dir, pm)
+		s.Close()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "plr filter: ledger:", err)
+			return 1
+		}
+	}
 	fmt.Printf("filter: seen %d", rep.Seen)
 	if len(rep.Dropped) > 0 {
 		keys := make([]string, 0, len(rep.Dropped))
@@ -487,6 +508,17 @@ func runFilter(args []string) int {
 		fmt.Printf(", dropped")
 		for _, k := range keys {
 			fmt.Printf(" %s=%d", k, rep.Dropped[k])
+		}
+	}
+	if len(rep.Moved) > 0 {
+		keys := make([]string, 0, len(rep.Moved))
+		for k := range rep.Moved {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		fmt.Printf(", moved")
+		for _, k := range keys {
+			fmt.Printf(" %s=%d", k, rep.Moved[k])
 		}
 	}
 	if len(rep.Classified) > 0 {
@@ -502,6 +534,9 @@ func runFilter(args []string) int {
 	}
 	if cleared > 0 {
 		fmt.Printf(", ledger_cleared=%d", cleared)
+	}
+	if moved > 0 {
+		fmt.Printf(", ledger_moved=%d", moved)
 	}
 	if rep.Errors > 0 {
 		fmt.Printf(", errors=%d", rep.Errors)

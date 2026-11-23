@@ -721,6 +721,58 @@ rules:
 	}
 }
 
+func TestApplyFilterMovesIntoRuleDir(t *testing.T) {
+	s, srcDir, sid := newStore(t)
+	writeSizedJPEG(t, filepath.Join(srcDir, "keep.jpg"), 800, 600)
+	writeSizedJPEG(t, filepath.Join(srcDir, "Screen Shot.jpg"), 1440, 900)
+	addImage(t, s, sid, "keep.jpg", "keep.jpg", "k", "jpeg", 100)
+	addImage(t, s, sid, "Screen Shot.jpg", "Screen Shot.jpg", "shot", "jpeg", 100)
+	for _, g := range []store.Group{
+		{ID: 1, Status: group.StatusResolved, PixelImageID: "k", StoredName: "keep.jpg"},
+		{ID: 2, Status: group.StatusResolved, PixelImageID: "shot", StoredName: "Screen Shot.jpg"},
+	} {
+		if err := s.SaveGroup(g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rs, err := filter.LoadBytes([]byte(`
+version: 1
+default: accept
+rules:
+  - name: pc-screenshot
+    match: { filename: "*Screen Shot*" }
+    action: move
+    tag: pc-screenshot
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := t.TempDir()
+	rep, err := Apply(s, Options{Target: target, Filter: rs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.FilterMoved["pc-screenshot"] != 1 {
+		t.Fatalf("moved=%v errors=%v", rep.FilterMoved, rep.Errors)
+	}
+	if _, err := os.Stat(filepath.Join(target, "keep.jpg")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(target, "pc-screenshot", "Screen Shot.jpg")); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := s.GroupOutputs(targetKey(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ledger[2].Name != "pc-screenshot/Screen Shot.jpg" {
+		t.Fatalf("ledger name=%q", ledger[2].Name)
+	}
+	if ledger[1].Name != "keep.jpg" {
+		t.Fatalf("kept name=%q", ledger[1].Name)
+	}
+}
+
 func TestClearDroppedOutputs(t *testing.T) {
 	s, _, _ := newStore(t)
 	target := t.TempDir()
@@ -783,5 +835,33 @@ func TestUpdateMovedOutputs(t *testing.T) {
 	}
 	if ledger[2].Name != "b.jpg" {
 		t.Fatalf("b=%q", ledger[2].Name)
+	}
+
+	// Restoring a classified file must not retarget a different output
+	// that shares the base name.
+	if err := s.SaveGroupOutput(key, 3, store.GroupOutput{Name: "phone-screenshot/IMG_0092.jpg", PixelID: "p3"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveGroupOutput(key, 4, store.GroupOutput{Name: "IMG_0092.jpg", PixelID: "p4"}); err != nil {
+		t.Fatal(err)
+	}
+	n, err = UpdateMovedOutputs(s, target, []PathMove{
+		{From: "phone-screenshot/IMG_0092.jpg", To: "IMG_0092 (1).jpg"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("restore updated=%d", n)
+	}
+	ledger, err = s.GroupOutputs(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ledger[3].Name != "IMG_0092 (1).jpg" {
+		t.Fatalf("restored=%q", ledger[3].Name)
+	}
+	if ledger[4].Name != "IMG_0092.jpg" {
+		t.Fatalf("kept=%q", ledger[4].Name)
 	}
 }

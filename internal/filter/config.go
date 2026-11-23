@@ -19,6 +19,7 @@ const (
 	ActionAccept   = "accept"
 	ActionDrop     = "drop"
 	ActionTag      = "tag"
+	ActionMove     = "move"
 	ActionClassify = "classify"
 )
 
@@ -35,6 +36,7 @@ type Ruleset struct {
 	Rules       []compiledRule
 	NeedsEXIF   bool
 	HasClassify bool
+	HasMove     bool
 }
 
 type compiledRule struct {
@@ -211,6 +213,16 @@ func compileDoc(doc rawDoc) (*Ruleset, error) {
 			if r.Classify != nil {
 				return nil, fmt.Errorf("filter rules: rule %q: classify is only valid with action classify", r.Name)
 			}
+		case ActionMove:
+			// A move files the image into <rule>/ and records a tag.
+			// The tag defaults to the rule name, which is also the directory.
+			if r.Classify != nil {
+				return nil, fmt.Errorf("filter rules: rule %q: classify is only valid with action classify", r.Name)
+			}
+			if cr.Tag == "" {
+				cr.Tag = r.Name
+			}
+			rs.HasMove = true
 		case ActionClassify:
 			if r.Tag != "" {
 				return nil, fmt.Errorf("filter rules: rule %q: tag is only valid with action tag", r.Name)
@@ -300,13 +312,17 @@ func ResolveVisionModel(cliModel, cliMmproj string, rs *Ruleset, fallback string
 	return model, mmproj
 }
 
-// CategoryDirs returns every classify label used as a folder name under the library.
+// CategoryDirs returns folder names a walk should skip: classify labels
+// and move-action rule names. Moved files already sit in the rule folder.
 func (rs *Ruleset) CategoryDirs() map[string]bool {
 	if rs == nil {
 		return nil
 	}
 	out := map[string]bool{}
 	for _, r := range rs.Rules {
+		if r.Action == ActionMove {
+			out[r.Name] = true
+		}
 		for label := range r.Categories {
 			out[label] = true
 		}

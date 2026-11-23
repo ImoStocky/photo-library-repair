@@ -51,6 +51,7 @@ type ClassifyManifestEntry struct {
 	Dst    string `json:"dst"`
 	Rule   string `json:"rule"`
 	Label  string `json:"label"`
+	Tag    string `json:"tag,omitempty"`
 	Size   int64  `json:"size"`
 	Time   string `json:"time"`
 }
@@ -71,7 +72,8 @@ func (m *ClassMover) Close() error {
 }
 
 // Move relocates src into root/label/rel (or dry-run plans it).
-func (m *ClassMover) Move(src, rel, rule, label string, size int64) (dst, toRel string, err error) {
+// action is the manifest verb (classify or move). tag is recorded with the move.
+func (m *ClassMover) Move(src, rel, rule, label, action, tag string, size int64) (dst, toRel string, err error) {
 	if m == nil {
 		return "", "", fmt.Errorf("nil class mover")
 	}
@@ -105,11 +107,12 @@ func (m *ClassMover) Move(src, rel, rule, label string, size int64) (dst, toRel 
 		return "", "", err
 	}
 	if err := m.appendManifest(ClassifyManifestEntry{
-		Action: ActionClassify,
+		Action: action,
 		Src:    src,
 		Dst:    dst,
 		Rule:   rule,
 		Label:  label,
+		Tag:    tag,
 		Size:   size,
 		Time:   time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {

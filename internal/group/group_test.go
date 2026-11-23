@@ -365,6 +365,52 @@ func TestPickNamePreferences(t *testing.T) {
 	}
 }
 
+func TestStoredNameUsesPixelFormat(t *testing.T) {
+	pix := im("pix", "shot.png", ha, ts(2024, 5, 1, 12, 0, 0), 4000, 3000, 5_000_000)
+	pix.Kind = "heic"
+	named := im("n", "IMG_0001.png", ha, ts(2024, 5, 1, 12, 0, 0), 800, 600, 100)
+	named.Kind = "png"
+	p := ResolveGroup([]Image{pix, named}, nil)
+	if p.PixelImageID != "pix" {
+		t.Fatalf("pixels = %s, want pix", p.PixelImageID)
+	}
+	if p.StoredName != "IMG_0001.heic" {
+		t.Fatalf("name = %q, want IMG_0001.heic", p.StoredName)
+	}
+
+	jpeg := im("j", "Photo.JPEG", ha, ts(2024, 5, 1, 12, 0, 0), 800, 600, 100)
+	jpeg.Kind = "jpeg"
+	if p := ResolveGroup([]Image{jpeg}, nil); p.StoredName != "Photo.JPEG" {
+		t.Fatalf("matching suffix changed: %q", p.StoredName)
+	}
+
+	tiff := im("t", "polaroid-frame.png", ha, ts(2024, 5, 1, 12, 0, 0), 1024, 1024, 100)
+	tiff.Kind = "tiff"
+	if p := ResolveGroup([]Image{tiff}, nil); p.StoredName != "polaroid-frame.tif" {
+		t.Fatalf("tiff name = %q", p.StoredName)
+	}
+
+	dbl := im("d", "image003.jpg.png", ha, ts(2024, 5, 1, 12, 0, 0), 100, 100, 10)
+	dbl.Kind = "jpeg"
+	if p := ResolveGroup([]Image{dbl}, nil); p.StoredName != "image003.jpg" {
+		t.Fatalf("double suffix = %q", p.StoredName)
+	}
+
+	undec := im("pix", "frame.png", "", ts(2024, 5, 1, 12, 0, 0), 10, 10, 10)
+	undec.Kind = "tiff"
+	p = ResolveGroup([]Image{undec}, fixedNameResolver{name: "kept.png"})
+	if p.StoredName != "kept.tif" {
+		t.Fatalf("resolver suffix = %q", p.StoredName)
+	}
+}
+
+type fixedNameResolver struct{ name string }
+
+func (fixedNameResolver) Name() string { return "fixed" }
+func (r fixedNameResolver) Resolve(Conflict) (Decision, error) {
+	return Decision{PixelImageID: "pix", CaptureImageID: "pix", StoredName: r.name}, nil
+}
+
 // bruteAggregate is the pre-banding all-pairs reference: identical sha256,
 // identical phash strings, and hamming distance within maxHamming all
 // group. It pins the behavior the band index must reproduce exactly.

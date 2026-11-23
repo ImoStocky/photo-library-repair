@@ -2,6 +2,12 @@ version: 1
 default: accept
 
 rules:
+  # Gate: only jpeg, heic, and png reach the rules below.
+  - name: not-photo-format
+    match:
+      not: { format: [jpeg, heic, png] }
+    action: drop
+
   - name: abnormal-aspect-ratio
     match:
       min_aspect_ratio: 16        # long side / short side > 16, either orientation
@@ -9,10 +15,15 @@ rules:
 
   - name: miniature
     match:
-      format: jpeg
-      aspect_ratio: 1             # square
-      max_width: 499              # < 500x500
-      max_height: 499
+      any:
+        - all:                      # small square jpeg
+            - { format: jpeg }
+            - { aspect_ratio: 1 }
+            - { max_width: 499 }    # both sides <= 499
+            - { max_height: 499 }
+        - all:                      # every square png
+            - { format: png }
+            - { aspect_ratio: 1 }
     action: drop
 
   - name: clutter
@@ -22,6 +33,112 @@ rules:
             - { format: png }
             - { max_file_size: 50KB }
         - all:                      # any format
-            - { max_width: 127 }    # < 128x128
-            - { max_height: 127 }
+            - { max_width: 256 }    # both sides <= 256
+            - { max_height: 256 }
+    action: drop
+
+  # HEIC with no camera EXIF, unless the frame is a real sensor size
+  # (12MP 4032×3024, 48MP 5712×4284 / 8064×6048, square 3024, 2316×3088).
+  # Catches mail/Apple artwork such as *-1080x1080-bb.heic.
+  - name: heic-no-exif
+    match:
+      all:
+        - { format: heic }
+        - { exif.Make: null }
+        - { exif.DateTimeOriginal: null }
+        - not:
+            any:
+              - { min_width: 4032, max_width: 4032, min_height: 3024, max_height: 3024 }
+              - { min_width: 3024, max_width: 3024, min_height: 4032, max_height: 4032 }
+              - { min_width: 3024, max_width: 3024, min_height: 3024, max_height: 3024 }
+              - { min_width: 5712, max_width: 5712, min_height: 4284, max_height: 4284 }
+              - { min_width: 4284, max_width: 4284, min_height: 5712, max_height: 5712 }
+              - { min_width: 8064, max_width: 8064, min_height: 6048, max_height: 6048 }
+              - { min_width: 6048, max_width: 6048, min_height: 8064, max_height: 8064 }
+              - { min_width: 4000, max_width: 4000, min_height: 3000, max_height: 3000 }
+              - { min_width: 3000, max_width: 3000, min_height: 4000, max_height: 4000 }
+              - { min_width: 2316, max_width: 2316, min_height: 3088, max_height: 3088 }
+              - { min_width: 3088, max_width: 3088, min_height: 2316, max_height: 2316 }
+    action: drop
+
+  # Outlook/Word inline images (image001.jpg). A date with no camera
+  # is still a mail asset. A copy that still has Make stays.
+  - name: mail-inline
+    match:
+      all:
+        - any:
+            - { filename: "*image[0-9][0-9][0-9]*" }
+            - { filename: "*Image[0-9][0-9][0-9]*" }
+        - { exif.Make: null }
+    action: drop
+
+  - name: mail-paste
+    match:
+      any:
+        - { filename: "*PastedGraphic*" }
+        - { filename: "*Outlook-*" }
+        - { filename: "*outlook-*" }
+    action: drop
+
+  # Screenshots are tagged and filed under the rule name. A picture still
+  # carries a camera Make, so these rules leave it where it is. Phone is
+  # first: a tall frame or a classic iPhone 16:9 frame is a phone screenshot,
+  # and anything else marked as a screenshot is a PC screenshot.
+  - name: phone-screenshot
+    match:
+      all:
+        - { exif.Make: null }
+        - any:
+            - { exif.UserComment: Screenshot }
+            - all:
+                - { format: png }
+                - any:
+                    - { filename: "IMG_[0-9]*" }
+                    - { filename: "img_[0-9]*" }
+            - any:
+                - { filename: "*Screen Shot*" }
+                - { filename: "*Screenshot*" }
+                - { filename: "*ScreenShot*" }
+                - { filename: "*screen shot*" }
+                - { filename: "*screenshot*" }
+        - any:
+            - { min_aspect_ratio: 2 }
+            - { min_width: 640, max_width: 640, min_height: 1136, max_height: 1136 }
+            - { min_width: 1136, max_width: 1136, min_height: 640, max_height: 640 }
+            - { min_width: 750, max_width: 750, min_height: 1334, max_height: 1334 }
+            - { min_width: 1334, max_width: 1334, min_height: 750, max_height: 750 }
+            - { min_width: 1242, max_width: 1242, min_height: 2208, max_height: 2208 }
+            - { min_width: 2208, max_width: 2208, min_height: 1242, max_height: 1242 }
+    action: move
+    tag: phone-screenshot
+
+  - name: pc-screenshot
+    match:
+      all:
+        - { exif.Make: null }
+        - any:
+            - { exif.UserComment: Screenshot }
+            - { filename: "*Screen Shot*" }
+            - { filename: "*Screenshot*" }
+            - { filename: "*ScreenShot*" }
+            - { filename: "*screen shot*" }
+            - { filename: "*screenshot*" }
+    action: move
+    tag: pc-screenshot
+
+  # No camera maker, and the frame is not a sensor shape (1:1, 5:4, 4:3,
+  # 3:2, 16:9, ±0.02). 1.52 keeps frames a hair over 3:2, such as a 6063×3971
+  # Apple original. Screenshots are moved by the rules above before this runs.
+  - name: odd-crop
+    match:
+      all:
+        - { exif.Make: null }
+        - not:
+            any:
+              - { aspect_ratio: 1 }
+              - { aspect_ratio: 1.25 }
+              - { aspect_ratio: 1.333 }
+              - { aspect_ratio: 1.5 }
+              - { aspect_ratio: 1.52 }
+              - { aspect_ratio: 1.778 }
     action: drop

@@ -32,6 +32,9 @@ func (rs *Ruleset) Evaluate(info *ImageInfo) Decision {
 		case ActionClassify:
 			// Model I/O lives in FilterDir's classify phase; sync Evaluate continues.
 			continue
+		case ActionMove:
+			tags = append(tags, r.Tag)
+			return Decision{Action: ActionMove, Rule: r.Name, Tags: tags}
 		case ActionAccept, ActionDrop:
 			return Decision{Action: r.Action, Rule: r.Name, Tags: tags}
 		}
@@ -61,6 +64,11 @@ func (rs *Ruleset) Explain(info *ImageInfo) (Decision, []ExplainStep) {
 				step.Detail = "classify (deferred to model phase)"
 				steps = append(steps, step)
 				continue
+			case ActionMove:
+				tags = append(tags, r.Tag)
+				step.Detail = "tag=" + r.Tag + " move=" + r.Name
+				steps = append(steps, step)
+				return Decision{Action: ActionMove, Rule: r.Name, Tags: tags}, steps
 			case ActionAccept, ActionDrop:
 				step.Detail = "terminal"
 				steps = append(steps, step)

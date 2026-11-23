@@ -85,3 +85,75 @@ rules:
 		t.Fatalf("second pass should skip denied: %v", rep2.Dropped)
 	}
 }
+
+func TestFilterDirDropsUndecodableNonPhoto(t *testing.T) {
+	root := t.TempDir()
+	writeJPEG(t, filepath.Join(root, "keep.jpg"), 800, 600)
+	if err := os.WriteFile(filepath.Join(root, "broken.tif"), []byte("not a tiff"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rs, err := Load("../../filter-rules/drop-junk.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	denier := NewDenier(filepath.Join(root, "denied"), false, nil)
+	defer denier.Close()
+	rep, err := FilterDir(t.Context(), root, rs, denier, DirOpts{Workers: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Errors != 0 {
+		t.Fatalf("errors=%d", rep.Errors)
+	}
+	if rep.Dropped["not-photo-format"] != 1 {
+		t.Fatalf("dropped=%v", rep.Dropped)
+	}
+	if _, err := os.Stat(filepath.Join(root, "keep.jpg")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "denied", "not-photo-format", "broken.tif")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFilterDirMovesAndTagsScreenshot(t *testing.T) {
+	root := t.TempDir()
+	writeJPEG(t, filepath.Join(root, "keep.jpg"), 800, 600)
+	writeJPEG(t, filepath.Join(root, "Screen Shot.jpg"), 1440, 900)
+	rs, err := LoadBytes([]byte(`
+version: 1
+default: accept
+rules:
+  - name: pc-screenshot
+    match: { filename: "*Screen Shot*" }
+    action: move
+    tag: pc-screenshot
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	denier := NewDenier(filepath.Join(root, "denied"), false, nil)
+	defer denier.Close()
+	mover := &ClassMover{Root: root}
+	defer mover.Close()
+	rep, err := FilterDir(t.Context(), root, rs, denier, DirOpts{Workers: 2, ClassMover: mover})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Moved["pc-screenshot"] != 1 {
+		t.Fatalf("moved=%v", rep.Moved)
+	}
+	if _, err := os.Stat(filepath.Join(root, "keep.jpg")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "pc-screenshot", "Screen Shot.jpg")); err != nil {
+		t.Fatal(err)
+	}
+	rep2, err := FilterDir(t.Context(), root, rs, denier, DirOpts{Workers: 2, ClassMover: mover})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.Moved["pc-screenshot"] != 0 {
+		t.Fatalf("second pass moved=%v", rep2.Moved)
+	}
+}

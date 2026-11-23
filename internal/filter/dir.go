@@ -15,6 +15,8 @@ type DirReport struct {
 	Seen       int
 	Dropped    map[string]int // rule name → count
 	DropRels   []string       // library-relative paths that were moved (or dry-run planned)
+	Moved      map[string]int // move rule → count
+	MoveRels   []ClassifyMove // rule-folder relocates (including dry-run)
 	Classified map[string]int // label → count
 	Moves      []ClassifyMove // classify relocates (including dry-run)
 	Errors     int
@@ -38,6 +40,21 @@ var libraryExts = map[string]bool{
 	".jpg": true, ".jpeg": true, ".png": true, ".gif": true,
 	".webp": true, ".tif": true, ".tiff": true,
 	".heic": true, ".heif": true,
+}
+
+// nonPhotoFormat reports the decoder format name for an extension that is
+// never jpeg, heic, or png. ok is false for photo extensions.
+func nonPhotoFormat(path string) (format string, ok bool) {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".gif":
+		return "gif", true
+	case ".webp":
+		return "webp", true
+	case ".tif", ".tiff":
+		return "tiff", true
+	default:
+		return "", false
+	}
 }
 
 type walkItem struct {
@@ -124,6 +141,7 @@ func FilterDir(ctx context.Context, root string, rs *Ruleset, denier *Denier, op
 	rep := &DirReport{
 		Seen:       len(items),
 		Dropped:    map[string]int{},
+		Moved:      map[string]int{},
 		Classified: map[string]int{},
 	}
 	if len(items) == 0 {
@@ -131,7 +149,7 @@ func FilterDir(ctx context.Context, root string, rs *Ruleset, denier *Denier, op
 	}
 
 	dropped := make(map[string]bool)
-	if err := phaseDrop(ctx, items, rs, denier, opts.Exif, workers, rep, dropped, opts.OnDropProgress); err != nil {
+	if err := phaseDrop(ctx, items, rs, denier, opts.ClassMover, opts.Exif, workers, rep, dropped, opts.OnDropProgress); err != nil {
 		return rep, err
 	}
 	if opts.Classifier == nil || !rs.HasClassify || opts.ClassMover == nil {
@@ -158,12 +176,15 @@ func underCategory(rel string, cats map[string]bool) bool {
 	return ok && cats[first]
 }
 
-func phaseDrop(ctx context.Context, items []walkItem, rs *Ruleset, denier *Denier, exif ExifLoader, workers int, rep *DirReport, dropped map[string]bool, onProgress func(done, total int64)) error {
+func phaseDrop(ctx context.Context, items []walkItem, rs *Ruleset, denier *Denier, mover *ClassMover, exif ExifLoader, workers int, rep *DirReport, dropped map[string]bool, onProgress func(done, total int64)) error {
 	type result struct {
-		rule string
-		rel  string
-		drop bool
-		err  error
+		rule  string
+		rel   string
+		toRel string
+		tag   string
+		drop  bool
+		move  bool
+		err   error
 	}
 	ch := make(chan result, len(items))
 	jobs := make(chan walkItem)
@@ -177,19 +198,47 @@ func phaseDrop(ctx context.Context, items []walkItem, rs *Ruleset, denier *Denie
 				}
 				info, err := LoadImageInfo(it.path, it.rel, exif)
 				if err != nil {
-					ch <- result{err: err}
-					continue
+					// A gif/tiff/webp the decoder refuses is still not a
+					// photo. Hand the extension format to the rules so the
+					// format gate can drop it before any other rule.
+					if format, nonPhoto := nonPhotoFormat(it.path); nonPhoto {
+						info = &ImageInfo{
+							Path:    it.path,
+							RelPath: it.rel,
+							Size:    it.size,
+							Format:  format,
+						}
+					} else {
+						ch <- result{err: err}
+						continue
+					}
 				}
 				dec := rs.Evaluate(info)
-				if dec.Action != ActionDrop {
+				switch dec.Action {
+				case ActionDrop:
+					if _, err := denier.Drop(it.path, it.rel, dec.Rule, it.size); err != nil {
+						ch <- result{err: err}
+						continue
+					}
+					ch <- result{drop: true, rule: dec.Rule, rel: it.rel}
+				case ActionMove:
+					if mover == nil {
+						ch <- result{err: fmt.Errorf("move %s: no destination writer", dec.Rule)}
+						continue
+					}
+					tag := dec.Rule
+					if len(dec.Tags) > 0 {
+						tag = dec.Tags[len(dec.Tags)-1]
+					}
+					_, toRel, err := mover.Move(it.path, it.rel, dec.Rule, dec.Rule, ActionMove, tag, it.size)
+					if err != nil {
+						ch <- result{err: err}
+						continue
+					}
+					ch <- result{move: true, rule: dec.Rule, rel: it.rel, toRel: toRel, tag: tag}
+				default:
 					ch <- result{}
-					continue
 				}
-				if _, err := denier.Drop(it.path, it.rel, dec.Rule, it.size); err != nil {
-					ch <- result{err: err}
-					continue
-				}
-				ch <- result{drop: true, rule: dec.Rule, rel: it.rel}
 			}
 		})
 	}
@@ -222,6 +271,16 @@ func phaseDrop(ctx context.Context, items []walkItem, rs *Ruleset, denier *Denie
 		if r.drop {
 			rep.Dropped[r.rule]++
 			rep.DropRels = append(rep.DropRels, r.rel)
+			dropped[r.rel] = true
+		}
+		if r.move {
+			rep.Moved[r.rule]++
+			rep.MoveRels = append(rep.MoveRels, ClassifyMove{
+				FromRel: r.rel,
+				ToRel:   r.toRel,
+				Label:   r.rule,
+				Rule:    r.rule,
+			})
 			dropped[r.rel] = true
 		}
 	}
@@ -328,7 +387,7 @@ func classifyOne(ctx context.Context, it walkItem, rs *Ruleset, opts DirOpts) (*
 		if label == "" {
 			continue
 		}
-		_, toRel, err := opts.ClassMover.Move(it.path, it.rel, r.Name, label, it.size)
+		_, toRel, err := opts.ClassMover.Move(it.path, it.rel, r.Name, label, ActionClassify, label, it.size)
 		if err != nil {
 			return nil, err
 		}

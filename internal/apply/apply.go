@@ -107,6 +107,7 @@ type Report struct {
 	Renamed       int            // outputs moved to a new name (incl. first-time prefixed placements)
 	Untouched     int            // outputs left in place by the ledger
 	FilterDropped map[string]int // rule name → count
+	FilterMoved   map[string]int // move rule → count
 	Errors        []string
 }
 
@@ -259,17 +260,18 @@ type PathMove struct {
 }
 
 // UpdateMovedOutputs rewrites apply-ledger Names when filter classify moves
-// files under a category folder. Matches From on relative path or base name.
+// files under a category folder. A flat From matches the ledger's base name.
+// A From that already sits in a directory matches only that relative path,
+// so a different file with the same base name is left alone.
 func UpdateMovedOutputs(s *store.Store, target string, moves []PathMove) (int, error) {
 	if s == nil || len(moves) == 0 {
 		return 0, nil
 	}
-	byFrom := make(map[string]string, len(moves)*2)
+	byFrom := make(map[string]string, len(moves))
 	for _, m := range moves {
-		from := filepath.Clean(m.From)
+		from := filepath.ToSlash(filepath.Clean(m.From))
 		to := filepath.ToSlash(filepath.Clean(m.To))
 		byFrom[strings.ToLower(from)] = to
-		byFrom[strings.ToLower(filepath.Base(from))] = to
 	}
 	key := targetKey(target)
 	ledger, err := s.GroupOutputs(key)
@@ -416,6 +418,7 @@ func Apply(s *store.Store, opts Options) (Report, error) {
 	rep.DryRun = opts.DryRun
 	if opts.Filter != nil {
 		rep.FilterDropped = map[string]int{}
+		rep.FilterMoved = map[string]int{}
 	}
 
 	var denier *filter.Denier
@@ -571,18 +574,6 @@ func Apply(s *store.Store, opts Options) (Report, error) {
 
 		name := planName(g, prev, hadPrev, taken)
 		prefixed := name != g.StoredName
-		destPath := filepath.Join(opts.Target, name)
-		action := ActionNew
-		if hadPrev {
-			switch {
-			case name != prev.Name:
-				action = ActionRenamed
-			case stale(prev, pixel.SHA256, sig) || !exists(name):
-				action = ActionUpdated
-			default:
-				action = ActionUntouched
-			}
-		}
 
 		if opts.Filter != nil {
 			info, ferr := filter.LoadImageInfo(srcPath, pixel.RelPath, opts.ExifLoad)
@@ -592,20 +583,17 @@ func Apply(s *store.Store, opts Options) (Report, error) {
 			}
 			dec := opts.Filter.Evaluate(info)
 			if dec.Action == filter.ActionDrop {
-				fr := FileResult{
-					Source: srcPath,
-					Dest:   destPath,
-					Group:  g.ID,
-					Action: ActionDropped,
-				}
-				// Remove this group's current library file (ledger name),
-				// not only planName — an unclaimed same-name file may force
-				// a prefix that does not exist on disk yet.
 				removeName := name
 				if hadPrev {
 					removeName = prev.Name
 				}
 				removePath := filepath.Join(opts.Target, removeName)
+				fr := FileResult{
+					Source: srcPath,
+					Dest:   filepath.Join(opts.Target, name),
+					Group:  g.ID,
+					Action: ActionDropped,
+				}
 				if _, err := os.Stat(removePath); err == nil {
 					if _, err := denier.Drop(removePath, removeName, dec.Rule, pixel.Size); err != nil {
 						rep.Errors = append(rep.Errors, fmt.Sprintf("group %d: deny existing: %v", g.ID, err))
@@ -626,6 +614,23 @@ func Apply(s *store.Store, opts Options) (Report, error) {
 				rep.Files = append(rep.Files, fr)
 				rep.count(ActionDropped, false)
 				continue
+			}
+			if dec.Action == filter.ActionMove && !strings.HasPrefix(name, dec.Rule+"/") {
+				name = dec.Rule + "/" + name
+				rep.FilterMoved[dec.Rule]++
+			}
+		}
+
+		destPath := filepath.Join(opts.Target, filepath.FromSlash(name))
+		action := ActionNew
+		if hadPrev {
+			switch {
+			case name != prev.Name:
+				action = ActionRenamed
+			case stale(prev, pixel.SHA256, sig) || !exists(name):
+				action = ActionUpdated
+			default:
+				action = ActionUntouched
 			}
 		}
 
@@ -655,7 +660,11 @@ func Apply(s *store.Store, opts Options) (Report, error) {
 		case ActionRenamed:
 			prevPath := filepath.Join(opts.Target, prev.Name)
 			if exists(prev.Name) && !stale(prev, pixel.SHA256, sig) {
-				placeErr = os.Rename(prevPath, destPath) // content still current
+				if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+					placeErr = err
+				} else {
+					placeErr = os.Rename(prevPath, destPath) // content still current
+				}
 			} else {
 				placeErr = place(srcPath, destPath, writeEXIF, facts, opts.EXIF)
 				if placeErr == nil {
@@ -749,6 +758,9 @@ func Apply(s *store.Store, opts Options) (Report, error) {
 // holds a partial file. With the full-data engine, every metadata tag in
 // the source survives; the built-in writer only carries the merged facts.
 func place(src, dest string, writeEXIF bool, facts exifwrite.Facts, tool *exif.Tool) error {
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
 	if !writeEXIF {
 		return copyFile(src, dest)
 	}
