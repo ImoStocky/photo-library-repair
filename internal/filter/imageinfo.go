@@ -35,6 +35,30 @@ type ImageInfo struct {
 	exifLoader ExifLoader
 }
 
+// FromLibrary builds ImageInfo from scanned library facts (and optional EXIF
+// tags) without reading a materialized/amalgamated target file. Path may be
+// the original source path for logging; dimensions and format come from the
+// database row. exif may be nil.
+func FromLibrary(path, relPath, format string, width, height int, size int64, exif map[string]string) *ImageInfo {
+	tags := map[string]string{}
+	if exif != nil {
+		maps.Copy(tags, exif)
+	}
+	return &ImageInfo{
+		Path:    path,
+		RelPath: relPath,
+		Size:    size,
+		Format:  format,
+		Width:   width,
+		Height:  height,
+		exifLoader: func(string) (map[string]string, error) {
+			out := make(map[string]string, len(tags))
+			maps.Copy(out, tags)
+			return out, nil
+		},
+	}
+}
+
 // LoadImageInfo reads size and header dimensions/format for path.
 func LoadImageInfo(path, relPath string, exif ExifLoader) (*ImageInfo, error) {
 	fi, err := os.Stat(path)

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,6 +35,7 @@ import (
 	"photo-library-repair/internal/filter"
 	"photo-library-repair/internal/group"
 	"photo-library-repair/internal/meta"
+	"photo-library-repair/internal/offset"
 	"photo-library-repair/internal/store"
 )
 
@@ -57,6 +59,10 @@ type Options struct {
 	DeniedDir string            // default: <Target>/denied
 	Denier    *filter.Denier    // optional; built from DeniedDir when nil
 	ExifLoad  filter.ExifLoader // optional EXIF tag source for rules
+	// Offset, when set, overlays effective DateTimeOriginal / OffsetTimeOriginal
+	// onto DB-backed filter ImageInfo. It does not mutate images rows; plan
+	// capture should already reflect the same rules when group/plan ran with them.
+	Offset *offset.Ruleset
 	// OnProgress reports (done, total) as each group is processed.
 	OnProgress func(done, total int64)
 }
@@ -576,7 +582,10 @@ func Apply(s *store.Store, opts Options) (Report, error) {
 		prefixed := name != g.StoredName
 
 		if opts.Filter != nil {
-			info, ferr := filter.LoadImageInfo(srcPath, pixel.RelPath, opts.ExifLoad)
+			// Filtration uses scanned library facts (+ optional offset-effective
+			// EXIF), not amalgamated target files. Falls back to decoding the
+			// source only when the DB row lacks dimensions.
+			info, ferr := filterInfoForApply(srcPath, srcDir, pixel, opts)
 			if ferr != nil {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("group %d: filter: %v", g.ID, ferr))
 				continue
@@ -906,4 +915,77 @@ func offsetString(sec int) string {
 		sec = -sec
 	}
 	return fmt.Sprintf("%s%02d:%02d", sign, sec/3600, (sec%3600)/60)
+}
+
+// filterInfoForApply builds filter.ImageInfo from the library row so rules
+// evaluate database facts (and offset-effective capture), not amalgamated
+// outputs. When width/height are missing, it decodes the source file once
+// for dimensions but still overlays effective EXIF from the DB/offset rules.
+func filterInfoForApply(srcPath, sourceDir string, pixel store.Image, opts Options) (*filter.ImageInfo, error) {
+	tags := effectiveEXIFTags(pixel, sourceDir, opts.Offset)
+	if pixel.Width > 0 && pixel.Height > 0 && pixel.Kind != "" {
+		return filter.FromLibrary(srcPath, pixel.RelPath, pixel.Kind, pixel.Width, pixel.Height, pixel.Size, tags), nil
+	}
+	base := opts.ExifLoad
+	loader := func(path string) (map[string]string, error) {
+		var m map[string]string
+		var err error
+		if base != nil {
+			m, err = base(path)
+		} else {
+			m, err = readJPEGExifTags(path)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if m == nil {
+			m = map[string]string{}
+		}
+		maps.Copy(m, tags)
+		return m, nil
+	}
+	return filter.LoadImageInfo(srcPath, pixel.RelPath, loader)
+}
+
+func effectiveEXIFTags(pixel store.Image, sourcePath string, rs *offset.Ruleset) map[string]string {
+	wall, zone := pixel.ExifCapture, pixel.ExifOffset
+	if rs != nil {
+		wall, zone = rs.ApplyStoreFields(pixel.Name, pixel.RelPath, sourcePath, pixel.ExifCamera, wall, zone)
+	}
+	tags := map[string]string{}
+	if wall != "" {
+		tags["DateTimeOriginal"] = wall
+	}
+	if zone != "" {
+		tags["OffsetTimeOriginal"] = zone
+	}
+	if pixel.ExifCamera != "" {
+		tags["Camera"] = pixel.ExifCamera
+	}
+	return tags
+}
+
+func readJPEGExifTags(path string) (map[string]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	facts, err := meta.FromJPEG(data)
+	if err != nil {
+		return map[string]string{}, nil
+	}
+	m := map[string]string{}
+	if facts.Capture != "" {
+		m["DateTimeOriginal"] = facts.Capture
+	}
+	if facts.Offset != "" {
+		m["OffsetTimeOriginal"] = facts.Offset
+	}
+	if facts.Orientation > 0 {
+		m["Orientation"] = fmt.Sprintf("%d", facts.Orientation)
+	}
+	if facts.Camera != "" {
+		m["Camera"] = facts.Camera
+	}
+	return m, nil
 }

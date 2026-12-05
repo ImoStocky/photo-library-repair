@@ -46,7 +46,7 @@ Incremental: `increment` = the same pipeline into an existing library.
 ## What exists today (MVP)
 
 ```text
-plr scan | group | plan | apply | build | increment | report | selftest
+plr scan | group | plan | apply | offset | filter | build | increment | report | selftest
 ```
 
 (`apply` ≡ materialize; see above.)
@@ -57,10 +57,11 @@ SQLite `plr.db`: `sources` / `images` / `groups`. Local CLI only.
 | --- | --- | --- |
 | Ingest | `internal/ingest` | Done — skip scanned dirs unless `--force` |
 | Hash | `internal/phash`, `fingerprint` | Done — 16-byte DCT phash (czkawka-style) |
+| Capture offset | `internal/offset` | Done — non-persistent YAML rules (`action: offset` + `by`, `action: timezone` + `zone`); `--offset-rules` on group/plan/apply/build; `plr offset` previews only; raw `images.exif_*` never mutated |
 | Group | `internal/group.Aggregate` | Done — sha256 + Hamming CC |
 | Plan / conflicts | `internal/group.ResolveGroup` | Done — rules per phase-5 brief; `Resolver` stub for Kronk |
 | Metadata engine | `internal/exif` | Done — embedded ExifTool 13.59 (WebAssembly, pure Go): reads every available tag, writes merged facts, preserves all other tags; built-in minimal reader/writer as fallback |
-| Materialize / apply | `internal/apply` | Done — copy + merged EXIF via the engine (all other tags preserved); `--move` deletes the source after a successful copy; writes `report.json` |
+| Materialize / apply | `internal/apply` | Done — copy + merged EXIF via the engine (all other tags preserved); `--move` deletes the source after a successful copy; writes `report.json`; apply-time `--filter-rules` evaluates library DB facts (not amalgamated outputs) |
 | One-shot | `plr build` | Done |
 | Incremental growth | `plr increment` | Done — scan + group + plan + apply into the existing DB; S6 partition (present/joined/new) + ambiguity → `ambiguous_merge` plan conflict; `--strict` optional pre-apply gate |
 | Kronk conflict resolve | `internal/kronk` | Done — opt-in `plr plan --ai` (Kronk decision model); rules remain the default |

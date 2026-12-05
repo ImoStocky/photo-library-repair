@@ -1,0 +1,16 @@
+# Example camera-clock repair rules (non-persistent).
+# Pass with --offset-rules on group / plan / apply / build / increment.
+# Preview: plr offset --rules PATH [--explain]
+version: 1
+rules:
+  - name: camera-two-hours-fast
+    match:
+      camera: "Canon*"
+    action: offset
+    by: -2h
+
+  - name: shot-in-tokyo
+    match:
+      source: "*japan*"
+    action: timezone
+    zone: "+09:00"

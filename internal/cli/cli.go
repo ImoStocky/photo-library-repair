@@ -25,6 +25,7 @@ import (
 	"photo-library-repair/internal/group"
 	"photo-library-repair/internal/ingest"
 	kronkai "photo-library-repair/internal/kronk"
+	"photo-library-repair/internal/offset"
 	"photo-library-repair/internal/phash"
 	"photo-library-repair/internal/progress"
 	"photo-library-repair/internal/selftest"
@@ -69,6 +70,8 @@ func Run(args []string) int {
 		return runPlan(rest)
 	case "apply":
 		return runApply(rest)
+	case "offset":
+		return runOffset(rest)
 	case "filter":
 		return runFilter(rest)
 	case "build":
@@ -98,10 +101,12 @@ Usage:
   plr scan     --dir DIR... [--force] [--db PATH] [--workers N] [--min-size-kb N]
                [--photoslibrary-all] [--phash-alg ALG] [--phash-size 8|16|32]
   plr group    [--max-hamming-chunking N] [--identity exif-first|pass|double-phash]
-               [--same-image-window DUR] [--db PATH]
-  plr plan     [--ai] [--model SOURCE] [--db PATH]
+               [--same-image-window DUR] [--offset-rules PATH] [--db PATH]
+  plr plan     [--ai] [--model SOURCE] [--offset-rules PATH] [--db PATH]
   plr apply    --target DIR [--dry-run] [--no-exif] [--move] [--strict] [--db PATH]
-               [--filter-rules PATH] [--denied-dir PATH]
+               [--filter-rules PATH] [--offset-rules PATH]
+               [--denied-dir PATH]
+  plr offset   --rules PATH [--db PATH] [--explain]
   plr filter   --dir DIR --filter-rules PATH [--denied-dir PATH] [--dry-run]
                [--db PATH] [--explain FILE] [--workers N] [--limit N]
                [--no-model] [--model SOURCE] [--mmproj PATH]
@@ -151,7 +156,12 @@ Commands:
             records the conflict reason. --strict refuses to write when any
             unresolved conflict remains (default off). Optional
             --filter-rules skips materializing drops and moves an existing
-            target file to --denied-dir (default <target>/denied).
+            target file to --denied-dir (default <target>/denied). Apply-time
+            filtration evaluates library DB facts (not amalgamated outputs).
+            --offset-rules overlays effective capture EXIF for those rules.
+  offset    Preview camera-clock repair rules against the library (no DB
+            writes). Use the same --offset-rules on group/plan/apply/build so
+            identity and materialize see corrected times idempotently.
   filter    Walk a materialized library (--dir), apply YAML firewall rules,
             and move drops to --denied-dir (default <dir>/denied). Then
             classify survivors (action: classify) with a Kronk vision model
@@ -237,6 +247,88 @@ func loadFilterRules(path string) (*filter.Ruleset, error) {
 		return nil, nil
 	}
 	return filter.Load(path)
+}
+
+func loadOffsetRules(path string) (*offset.Ruleset, error) {
+	if path == "" {
+		return nil, nil
+	}
+	return offset.Load(path)
+}
+
+// runOffset previews effective capture times; it never writes the DB.
+func runOffset(args []string) int {
+	fs := flag.NewFlagSet("offset", flag.ExitOnError)
+	rulesPath := fs.String("rules", "", "YAML camera-clock repair rules (required)")
+	db := fs.String("db", "plr.db", "path to the SQLite library")
+	explain := fs.Bool("explain", false, "print every image's effective capture (default: summary only)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *rulesPath == "" {
+		fmt.Fprintln(os.Stderr, "plr offset: --rules is required")
+		return 2
+	}
+	rs, err := loadOffsetRules(*rulesPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plr offset:", err)
+		return 2
+	}
+	s, err := store.Open(*db)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plr offset:", err)
+		return 1
+	}
+	defer s.Close()
+	imgs, err := s.AllImages()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plr offset:", err)
+		return 1
+	}
+	sources, err := s.Sources()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plr offset:", err)
+		return 1
+	}
+	changed, skipped, unchanged := 0, 0, 0
+	byRule := map[string]int{}
+	for _, im := range imgs {
+		if im.ExifCapture == "" {
+			skipped++
+			continue
+		}
+		r := rs.Effective(offset.Subject{
+			Name:        im.Name,
+			RelPath:     im.RelPath,
+			Source:      sources[im.SourceID],
+			Camera:      im.ExifCamera,
+			ExifCapture: im.ExifCapture,
+			ExifOffset:  im.ExifOffset,
+		})
+		if !r.Changed {
+			unchanged++
+			continue
+		}
+		changed++
+		byRule[r.Rule]++
+		if *explain {
+			fmt.Printf("%s: %s %q %q -> %q %q\n",
+				im.RelPath, r.Action, im.ExifCapture, im.ExifOffset, r.Wall, r.Offset)
+		}
+	}
+	fmt.Printf("offset preview: %d would change, %d unchanged, %d skipped (no capture)\n",
+		changed, unchanged, skipped)
+	if len(byRule) > 0 {
+		keys := make([]string, 0, len(byRule))
+		for k := range byRule {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Printf("  %s: %d\n", k, byRule[k])
+		}
+	}
+	return 0
 }
 
 func filterExifLoader(tool *exif.Tool) filter.ExifLoader {
@@ -614,6 +706,7 @@ func runGroup(args []string) int {
 	sameWindowStr := fs.String("same-image-window", "1s", "exif-first: zone-resolved capture-time gap that means the same image; a bare number is seconds")
 	blockH := fs.Int("identity-block-hamming", 0, "dual-hash gate: max blockhash-16 distance (0 = strategy default: 10 exif-first, 24 double-phash)")
 	gradH := fs.Int("identity-grad-hamming", 0, "dual-hash gate: max double-gradient-16 distance (0 = strategy default: 10 exif-first, 20 double-phash)")
+	offsetRules := fs.String("offset-rules", "", "YAML camera-clock repair rules (non-persistent; applied at group time)")
 	db := fs.String("db", "plr.db", "path to the SQLite library")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -621,6 +714,11 @@ func runGroup(args []string) int {
 	sameWindow, err := parseDuration(*sameWindowStr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "plr group: invalid --same-image-window %q: %v\n", *sameWindowStr, err)
+		return 2
+	}
+	ors, err := loadOffsetRules(*offsetRules)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plr group:", err)
 		return 2
 	}
 	s, err := store.Open(*db)
@@ -635,6 +733,7 @@ func runGroup(args []string) int {
 		SameWindow: sameWindow,
 		BlockH:     *blockH,
 		GradH:      *gradH,
+		Offset:     ors,
 	})
 }
 
@@ -644,6 +743,7 @@ type groupPhaseOpts struct {
 	SameWindow time.Duration
 	BlockH     int
 	GradH      int
+	Offset     *offset.Ruleset
 }
 
 // runGroupPhase is the group step, shared by "plr group" and "plr build".
@@ -657,6 +757,11 @@ func runGroupPhase(s *store.Store, opts groupPhaseOpts) int {
 		fmt.Println("no images recorded; run plr scan first")
 		return 0
 	}
+	sources, err := s.Sources()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plr group:", err)
+		return 1
+	}
 	strat, err := identityStrategy(s, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "plr group:", err)
@@ -664,7 +769,7 @@ func runGroupPhase(s *store.Store, opts groupPhaseOpts) int {
 	}
 	pipe := group.Pipeline{CandidateRadius: opts.MaxHamming, Identity: strat}
 	t0 := time.Now()
-	assign, groups, err := pipe.Run(toGroupImages(imgs))
+	assign, groups, err := pipe.Run(toGroupImages(imgs, sources, opts.Offset))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "plr group:", err)
 		return 1
@@ -707,20 +812,25 @@ func runIncrementGroupPhaseCounted(s *store.Store, opts groupPhaseOpts, before m
 		fmt.Fprintln(os.Stderr, "plr increment:", err)
 		return 1
 	}
+	sources, err := s.Sources()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plr increment:", err)
+		return 1
+	}
 	var lib []group.LibMember
 	var incoming []group.Image
 	for _, im := range imgs {
 		switch {
 		case !before[im.ID]:
 			// Added by this scan.
-			incoming = append(incoming, toGroupImage(im))
+			incoming = append(incoming, toGroupImage(im, sources, opts.Offset))
 		case im.GroupID == 0:
 			// Already in the library but never grouped (e.g. a prior
 			// increment crashed after scan). Treat as incoming so a
 			// retry finishes the merge instead of dropping them.
-			incoming = append(incoming, toGroupImage(im))
+			incoming = append(incoming, toGroupImage(im, sources, opts.Offset))
 		default:
-			lib = append(lib, group.LibMember{Image: toGroupImage(im), GroupID: im.GroupID})
+			lib = append(lib, group.LibMember{Image: toGroupImage(im, sources, opts.Offset), GroupID: im.GroupID})
 		}
 	}
 	if len(lib) == 0 {
@@ -866,8 +976,14 @@ func runPlan(args []string) int {
 	fs := flag.NewFlagSet("plan", flag.ExitOnError)
 	ai := fs.Bool("ai", false, "settle conflict groups with the Kronk decision model")
 	modelSource := fs.String("model", kronkai.DefaultModel, "Kronk decision model source for --ai")
+	offsetRules := fs.String("offset-rules", "", "YAML camera-clock repair rules (non-persistent; applied at plan time)")
 	db := fs.String("db", "plr.db", "path to the SQLite library")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	ors, err := loadOffsetRules(*offsetRules)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plr plan:", err)
 		return 2
 	}
 	s, err := store.Open(*db)
@@ -890,11 +1006,11 @@ func runPlan(args []string) int {
 		defer close()
 		fmt.Printf("decision model %s loaded; settling conflicts\n", res.Name())
 	}
-	return runPlanPhase(s, res)
+	return runPlanPhase(s, res, ors)
 }
 
 // runPlanPhase is the plan step, shared by "plr plan" and "plr build".
-func runPlanPhase(s *store.Store, res group.Resolver) int {
+func runPlanPhase(s *store.Store, res group.Resolver, ors *offset.Ruleset) int {
 	imgs, err := s.AllImages()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "plr plan:", err)
@@ -904,6 +1020,11 @@ func runPlanPhase(s *store.Store, res group.Resolver) int {
 		fmt.Println("no images recorded; run plr scan first")
 		return 0
 	}
+	sources, err := s.Sources()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plr plan:", err)
+		return 1
+	}
 	byGroup := map[int64][]group.Image{}
 	assign := make(map[string]int64, len(imgs))
 	for _, im := range imgs {
@@ -911,7 +1032,7 @@ func runPlanPhase(s *store.Store, res group.Resolver) int {
 			fmt.Println("images without a group; run plr group first")
 			return 1
 		}
-		byGroup[im.GroupID] = append(byGroup[im.GroupID], toGroupImage(im))
+		byGroup[im.GroupID] = append(byGroup[im.GroupID], toGroupImage(im, sources, ors))
 		assign[im.ID] = im.GroupID
 	}
 	ambiguous, err := s.AmbiguousGroups()
@@ -983,6 +1104,7 @@ func runApply(args []string) int {
 	strict := fs.Bool("strict", false, "refuse to materialize when unresolved conflict groups remain")
 	db := fs.String("db", "plr.db", "path to the SQLite library")
 	filterRules := fs.String("filter-rules", "", "YAML firewall rules; omit to disable filtering")
+	offsetRules := fs.String("offset-rules", "", "YAML camera-clock repair rules (overlay for filter EXIF; non-persistent)")
 	deniedDir := fs.String("denied-dir", "", "where filter drops are moved (default: <target>/denied)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -992,6 +1114,11 @@ func runApply(args []string) int {
 		return 2
 	}
 	rs, err := loadFilterRules(*filterRules)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plr apply:", err)
+		return 2
+	}
+	ors, err := loadOffsetRules(*offsetRules)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "plr apply:", err)
 		return 2
@@ -1020,6 +1147,7 @@ func runApply(args []string) int {
 		Filter:    rs,
 		DeniedDir: *deniedDir,
 		ExifLoad:  exifLoad,
+		Offset:    ors,
 	})
 }
 
@@ -1145,6 +1273,7 @@ func runPipeline(cmd string, args []string) int {
 	phashAlg := fs.String("phash-alg", "dct", "candidate perceptual hash (default dct)")
 	phashSize := fs.Int("phash-size", 0, "square DCT size 8, 16, or 32 (0 = legacy 16x8 DCT)")
 	filterRules := fs.String("filter-rules", "", "YAML firewall rules applied during apply; omit to disable")
+	offsetRules := fs.String("offset-rules", "", "YAML camera-clock repair rules (non-persistent; group/plan/apply)")
 	deniedDir := fs.String("denied-dir", "", "where filter drops are moved (default: <target>/denied)")
 	fs.Var(&dirs, "dir", "directory to scan (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -1160,6 +1289,11 @@ func runPipeline(cmd string, args []string) int {
 		return 2
 	}
 	rs, err := loadFilterRules(*filterRules)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plr "+cmd+":", err)
+		return 2
+	}
+	ors, err := loadOffsetRules(*offsetRules)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "plr "+cmd+":", err)
 		return 2
@@ -1220,13 +1354,14 @@ func runPipeline(cmd string, args []string) int {
 				SameWindow: sameWindow,
 				BlockH:     *blockH,
 				GradH:      *gradH,
+				Offset:     ors,
 			}
 			if cmd == "increment" && len(libSnapshot) > 0 {
 				return runIncrementGroupPhaseCounted(s, opts, libSnapshot, stages)
 			}
 			return runGroupPhase(s, opts)
 		}},
-		{"plan", func() int { return runPlanPhase(s, nil) }},
+		{"plan", func() int { return runPlanPhase(s, nil, ors) }},
 		{"commit", func() int { return runCommitPhase(s, cmd) }},
 		{"apply", func() int {
 			var exifLoad filter.ExifLoader
@@ -1245,6 +1380,7 @@ func runPipeline(cmd string, args []string) int {
 				Filter:    rs,
 				DeniedDir: *deniedDir,
 				ExifLoad:  exifLoad,
+				Offset:    ors,
 			})
 		}},
 	}
@@ -1486,23 +1622,27 @@ func runSelftest(args []string) int {
 	return 0
 }
 
-func toGroupImages(imgs []store.Image) []group.Image {
+func toGroupImages(imgs []store.Image, sources map[int64]string, rs *offset.Ruleset) []group.Image {
 	out := make([]group.Image, len(imgs))
 	for i := range imgs {
-		out[i] = toGroupImage(imgs[i])
+		out[i] = toGroupImage(imgs[i], sources, rs)
 	}
 	return out
 }
 
-func toGroupImage(im store.Image) group.Image {
+func toGroupImage(im store.Image, sources map[int64]string, rs *offset.Ruleset) group.Image {
+	capture, zone := im.ExifCapture, im.ExifOffset
+	if rs != nil {
+		capture, zone = rs.ApplyStoreFields(im.Name, im.RelPath, sources[im.SourceID], im.ExifCamera, capture, zone)
+	}
 	return group.Image{
 		ID:          im.ID,
 		Name:        im.Name,
 		SHA256:      im.SHA256,
 		Phash:       im.Phash,
 		CreatedAt:   im.CreatedAt,
-		ExifCapture: im.ExifCapture,
-		ExifOffset:  im.ExifOffset,
+		ExifCapture: capture,
+		ExifOffset:  zone,
 		ExifCamera:  im.ExifCamera,
 		Width:       im.Width,
 		Height:      im.Height,

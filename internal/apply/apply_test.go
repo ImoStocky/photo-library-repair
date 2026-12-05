@@ -14,6 +14,7 @@ import (
 	"photo-library-repair/internal/filter"
 	"photo-library-repair/internal/group"
 	"photo-library-repair/internal/meta"
+	"photo-library-repair/internal/offset"
 	"photo-library-repair/internal/store"
 	"photo-library-repair/internal/testimg"
 )
@@ -863,5 +864,108 @@ func TestUpdateMovedOutputs(t *testing.T) {
 	}
 	if ledger[4].Name != "IMG_0092.jpg" {
 		t.Fatalf("kept=%q", ledger[4].Name)
+	}
+}
+
+// TestApplyFilterUsesDBCaptureWithOffset checks apply-time filtration against
+// library row facts + non-persistent offset rules — not amalgamated target
+// files, and not raw source-file EXIF when DB dimensions are present.
+func TestApplyFilterUsesDBCaptureWithOffset(t *testing.T) {
+	s, srcDir, sid := newStore(t)
+	// Source JPEG deliberately has no / different capture EXIF so a file-based
+	// filter would not see the DB capture time.
+	addFile(t, srcDir, "skew.jpg", testimg.JPEG(testimg.Textured(64, 48, 3), 90))
+	addFile(t, srcDir, "ok.jpg", testimg.JPEG(testimg.Textured(64, 48, 4), 90))
+
+	rawWall := "2024:05:01 14:30:00"
+	rawZone := "+02:00"
+	for _, row := range []store.Image{
+		{
+			ID: "skew", SourceID: sid, RelPath: "skew.jpg", Name: "skew.jpg",
+			Kind: "jpeg", Width: 64, Height: 48, Size: 100,
+			ExifCapture: rawWall, ExifOffset: rawZone, ExifCamera: "Canon EOS R5",
+		},
+		{
+			ID: "ok", SourceID: sid, RelPath: "ok.jpg", Name: "ok.jpg",
+			Kind: "jpeg", Width: 64, Height: 48, Size: 100,
+			ExifCapture: "2024:05:01 09:00:00", ExifOffset: rawZone, ExifCamera: "Sony ILCE-7",
+		},
+	} {
+		if _, _, err := s.UpsertImage(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, g := range []store.Group{
+		{ID: 1, Status: group.StatusResolved, PixelImageID: "skew", StoredName: "skew.jpg",
+			CaptureTime: "2024:05:01 12:30:00", CaptureInstant: instant},
+		{ID: 2, Status: group.StatusResolved, PixelImageID: "ok", StoredName: "ok.jpg",
+			CaptureTime: "2024:05:01 09:00:00", CaptureInstant: instant - 3600},
+	} {
+		if err := s.SaveGroup(g); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ors, err := offset.LoadBytes([]byte(`
+version: 1
+rules:
+  - name: canon-fast
+    match: { camera: "Canon*" }
+    action: offset
+    by: -2h
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Drop when effective (offset-corrected) DateTimeOriginal matches noon.
+	frs, err := filter.LoadBytes([]byte(`
+version: 1
+default: accept
+rules:
+  - name: drop-noon
+    match: { exif.DateTimeOriginal: "2024:05:01 12:30:00" }
+    action: drop
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	target := t.TempDir()
+	rep, err := Apply(s, Options{Target: target, Filter: frs, Offset: ors})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.FilterDropped["drop-noon"] != 1 {
+		t.Fatalf("dropped=%v errors=%v files=%v", rep.FilterDropped, rep.Errors, rep.Files)
+	}
+	if _, err := os.Stat(filepath.Join(target, "skew.jpg")); !os.IsNotExist(err) {
+		t.Fatalf("skew.jpg should not be materialized: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(target, "ok.jpg")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Raw scanned capture must remain untouched (idempotent / non-persistent).
+	imgs, err := s.AllImages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, im := range imgs {
+		if im.ID == "skew" && (im.ExifCapture != rawWall || im.ExifOffset != rawZone) {
+			t.Fatalf("DB mutated: %+v", im)
+		}
+	}
+
+	// Without offset rules, the same filter sees raw DB 14:30 and keeps skew.
+	target2 := t.TempDir()
+	rep2, err := Apply(s, Options{Target: target2, Filter: frs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.FilterDropped["drop-noon"] != 0 {
+		t.Fatalf("without offset should not drop: %v", rep2.FilterDropped)
+	}
+	if _, err := os.Stat(filepath.Join(target2, "skew.jpg")); err != nil {
+		t.Fatal(err)
 	}
 }

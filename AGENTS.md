@@ -36,11 +36,13 @@ internal/ingest/        # scan
 internal/phash/         # 16-byte DCT perceptual hash
 internal/fingerprint/   # decode + hash + EXIF facts
 internal/group/         # Aggregate + ResolveGroup (plan/conflicts)
+internal/offset/        # non-persistent capture offset / timezone rules
 internal/meta/          # JPEG EXIF read (fallback)
 internal/exif/          # full-data EXIF engine (embedded ExifTool, WASM)
 internal/exifwrite/     # JPEG EXIF write (fallback)
 internal/store/         # SQLite sources/images/groups
 internal/apply/         # materialize (copy + write EXIF)
+internal/filter/        # firewall + classify
 internal/selftest/      # plr selftest
 ```
 
