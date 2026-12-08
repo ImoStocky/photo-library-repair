@@ -34,9 +34,10 @@ type FlattenReport struct {
 	Moves   []ClassifyMove
 }
 
-// FlattenClassify reverses classify-manifest.jsonl moves so files sit at their
-// pre-classify paths again (post-apply flat layout). Denied/ is untouched;
-// use RestoreDenied for that. After a successful non-dry-run, the manifest is removed.
+// FlattenClassify reverses classify-manifest.jsonl moves (classify, plain move,
+// and group_by_timestamp) so files sit at their pre-move paths again. Denied/
+// is untouched; use RestoreDenied for that. After a successful non-dry-run,
+// the manifest is removed.
 func FlattenClassify(root string, opts FlattenOpts) (FlattenReport, error) {
 	var rep FlattenReport
 	root, err := filepath.Abs(root)

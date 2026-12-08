@@ -513,8 +513,11 @@ func Apply(s *store.Store, opts Options) (Report, error) {
 	}
 
 	if !opts.DryRun {
-		if err := os.MkdirAll(opts.Target, 0o755); err != nil {
+		if err := os.MkdirAll(opts.Target, DefaultDirMode); err != nil {
 			return rep, fmt.Errorf("create target %q: %w", opts.Target, err)
+		}
+		if err := os.Chmod(opts.Target, DefaultDirMode); err != nil {
+			return rep, fmt.Errorf("set target mode %q: %w", opts.Target, err)
 		}
 		// Leftover place() temps from a killed prior run; ignore remove errors.
 		if matches, err := filepath.Glob(filepath.Join(opts.Target, "*.tmp")); err == nil {
@@ -669,7 +672,10 @@ func Apply(s *store.Store, opts Options) (Report, error) {
 		case ActionRenamed:
 			prevPath := filepath.Join(opts.Target, prev.Name)
 			if exists(prev.Name) && !stale(prev, pixel.SHA256, sig) {
-				if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+				parent := filepath.Dir(destPath)
+				if err := os.MkdirAll(parent, DefaultDirMode); err != nil {
+					placeErr = err
+				} else if err := os.Chmod(parent, DefaultDirMode); err != nil {
 					placeErr = err
 				} else {
 					placeErr = os.Rename(prevPath, destPath) // content still current
@@ -690,6 +696,12 @@ func Apply(s *store.Store, opts Options) (Report, error) {
 		if placeErr != nil {
 			rep.Errors = append(rep.Errors, fmt.Sprintf("group %d: %v", g.ID, placeErr))
 			continue
+		}
+		// Normalize mode even for Untouched / in-library renames so a
+		// re-apply repairs 0600 outputs without rewriting bytes. Sources
+		// are never chmod'd.
+		if err := ensureLibraryFileMode(destPath); err != nil {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("group %d: set library mode: %v", g.ID, err))
 		}
 		// Stamp FS times from the planned capture (earliest EXIF in the
 		// group, else earliest file creation). Untouched outputs are
@@ -762,16 +774,38 @@ func Apply(s *store.Store, opts Options) (Report, error) {
 	return rep, nil
 }
 
+// DefaultFileMode is the permission bits for every library output file.
+// Sources are never chmod'd.
+const DefaultFileMode os.FileMode = 0o644
+
+// DefaultDirMode is used for library directories. File mode must never be
+// applied to directories: without +x they are unlistable/untraversable and
+// Photos folder import fails.
+const DefaultDirMode os.FileMode = 0o755
+
+func ensureLibraryFileMode(path string) error {
+	return os.Chmod(path, DefaultFileMode)
+}
+
 // place copies src to dest, writing merged EXIF when requested. The write
 // goes to a temporary file that is renamed into place, so the target never
 // holds a partial file. With the full-data engine, every metadata tag in
 // the source survives; the built-in writer only carries the merged facts.
+// Destination files get DefaultFileMode; directories get DefaultDirMode.
+// The source file is untouched.
 func place(src, dest string, writeEXIF bool, facts exifwrite.Facts, tool *exif.Tool) error {
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+	parent := filepath.Dir(dest)
+	if err := os.MkdirAll(parent, DefaultDirMode); err != nil {
+		return err
+	}
+	if err := os.Chmod(parent, DefaultDirMode); err != nil {
 		return err
 	}
 	if !writeEXIF {
-		return copyFile(src, dest)
+		if err := copyFile(src, dest); err != nil {
+			return err
+		}
+		return ensureLibraryFileMode(dest)
 	}
 	tmp := dest + ".tmp"
 	if tool != nil {
@@ -799,15 +833,19 @@ func place(src, dest string, writeEXIF bool, facts exifwrite.Facts, tool *exif.T
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(tmp, out, 0o644); err != nil {
+		if err := os.WriteFile(tmp, out, DefaultFileMode); err != nil {
 			return err
 		}
+	}
+	if err := ensureLibraryFileMode(tmp); err != nil {
+		os.Remove(tmp)
+		return err
 	}
 	if err := os.Rename(tmp, dest); err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	return nil
+	return ensureLibraryFileMode(dest)
 }
 
 // sameFile reports whether a and b refer to the same file (symlinks
@@ -833,7 +871,7 @@ func copyFile(src, dest string) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.Create(tmp)
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, DefaultFileMode)
 	if err != nil {
 		return err
 	}
@@ -844,6 +882,11 @@ func copyFile(src, dest string) error {
 	if copyErr != nil {
 		os.Remove(tmp)
 		return copyErr
+	}
+	// Chmod before rename so a tight umask cannot leave the library file at 0600.
+	if err := ensureLibraryFileMode(tmp); err != nil {
+		os.Remove(tmp)
+		return err
 	}
 	if err := os.Rename(tmp, dest); err != nil {
 		os.Remove(tmp)

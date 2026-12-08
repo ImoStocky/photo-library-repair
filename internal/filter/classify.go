@@ -71,9 +71,19 @@ func (m *ClassMover) Close() error {
 	return err
 }
 
-// Move relocates src into root/label/rel (or dry-run plans it).
+// Move relocates src into root/label/rel (legacy whole-tree layout).
 // action is the manifest verb (classify or move). tag is recorded with the move.
 func (m *ClassMover) Move(src, rel, rule, label, action, tag string, size int64) (dst, toRel string, err error) {
+	return m.move(src, rel, rule, label, action, tag, size, false)
+}
+
+// MoveInSublocation relocates src to <dir(rel)>/<label>/<base(rel)> so
+// structure is created inside the file's parent sublocation.
+func (m *ClassMover) MoveInSublocation(src, rel, rule, label, action, tag string, size int64) (dst, toRel string, err error) {
+	return m.move(src, rel, rule, label, action, tag, size, true)
+}
+
+func (m *ClassMover) move(src, rel, rule, label, action, tag string, size int64, inSublocation bool) (dst, toRel string, err error) {
 	if m == nil {
 		return "", "", fmt.Errorf("nil class mover")
 	}
@@ -84,7 +94,17 @@ func (m *ClassMover) Move(src, rel, rule, label, action, tag string, size int64)
 	if rel == "." || strings.HasPrefix(rel, "..") {
 		rel = filepath.Base(src)
 	}
-	toRel = filepath.ToSlash(filepath.Join(label, rel))
+	if inSublocation {
+		dir := filepath.Dir(rel)
+		base := filepath.Base(rel)
+		if dir == "." {
+			toRel = filepath.ToSlash(filepath.Join(label, base))
+		} else {
+			toRel = filepath.ToSlash(filepath.Join(dir, label, base))
+		}
+	} else {
+		toRel = filepath.ToSlash(filepath.Join(label, rel))
+	}
 	dst = filepath.Join(m.Root, filepath.FromSlash(toRel))
 	if m.Out != nil {
 		fmt.Fprintf(m.Out, "%s -> %s  rule=%s label=%s\n", src, dst, rule, label)

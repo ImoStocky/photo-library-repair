@@ -1,0 +1,14 @@
+version: 1
+default: accept
+
+# Pre-2009 Leica cohort already clock-corrected and staged under time-fix/.
+# Do not flatten the rest of the library; do not touch denied/.
+rules:
+  - name: by-run
+    from: time-fix
+    recursive: false
+    match: { format: [jpeg, png, heic, webp] }
+    action: move
+    group_by_timestamp:
+      gap: 7d
+      subfolder_name: "YYYY-MM-DD"

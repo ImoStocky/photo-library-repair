@@ -62,9 +62,32 @@ SQLite `plr.db`: `sources` / `images` / `groups`. Local CLI only.
 | Plan / conflicts | `internal/group.ResolveGroup` | Done — rules per phase-5 brief; `Resolver` stub for Kronk |
 | Metadata engine | `internal/exif` | Done — embedded ExifTool 13.59 (WebAssembly, pure Go): reads every available tag, writes merged facts, preserves all other tags; built-in minimal reader/writer as fallback |
 | Materialize / apply | `internal/apply` | Done — copy + merged EXIF via the engine (all other tags preserved); `--move` deletes the source after a successful copy; writes `report.json`; apply-time `--filter-rules` evaluates library DB facts (not amalgamated outputs) |
+| Filter location / timestamp runs | `internal/filter` | Done — rules may set `from` + `recursive`; `action: move` + `group_by_timestamp` clusters capture-time runs (default gap `7d`) into `subfolder_name` folders (conventional `YYYY-MM-DD`); undo with `plr filter --flatten` or re-`apply` to a fresh target |
 | One-shot | `plr build` | Done |
 | Incremental growth | `plr increment` | Done — scan + group + plan + apply into the existing DB; S6 partition (present/joined/new) + ambiguity → `ambiguous_merge` plan conflict; `--strict` optional pre-apply gate |
 | Kronk conflict resolve | `internal/kronk` | Done — opt-in `plr plan --ai` (Kronk decision model); rules remain the default |
+
+## Capture-time offset (non-persistent)
+
+Camera clock / timezone repair for a batch. Rules live in YAML and are
+reapplied each run — **`images.exif_*` stay as scanned**.
+
+```text
+plr group|plan|apply|build|increment --offset-rules PATH
+plr offset --rules PATH [--explain]   # preview only; never writes the DB
+```
+
+| Action | Parameter | Effect on the effective view |
+| --- | --- | --- |
+| `offset` | `by: -2h` | Shift capture instant; wall clock moves; zone unchanged |
+| `timezone` | `zone: "+09:00"` | Set zone only; wall unchanged (UTC instant reinterprets) |
+
+First-match-wins. Empty capture is skipped (no invented times). Same rules
+twice on the same raw row → same effective times (idempotent). Re-plan
+without `--offset-rules` restores raw-derived `groups.capture_*`.
+
+Example: [`offset-rules/example-camera-clock.yaml`](../offset-rules/example-camera-clock.yaml).
+Package: `internal/offset`.
 
 ## Related
 

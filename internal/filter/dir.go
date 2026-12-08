@@ -63,8 +63,8 @@ type walkItem struct {
 	size int64
 }
 
-// FilterDir walks a materialized library root: phase 1 applies drop/accept/tag;
-// phase 2 classifies survivors in batches (when Classifier is set). Denied and
+// FilterDir walks a materialized library root: phase 1 applies drop/accept/tag/move;
+// phase 2 classifies survivors; phase 3 runs move+group_by_timestamp. Denied and
 // category folders are skipped on the walk.
 func FilterDir(ctx context.Context, root string, rs *Ruleset, denier *Denier, opts DirOpts) (*DirReport, error) {
 	if rs == nil {
@@ -100,7 +100,7 @@ func FilterDir(ctx context.Context, root string, rs *Ruleset, denier *Denier, op
 				return filepath.SkipDir
 			}
 			base := d.Name()
-			if skipDirs[base] {
+			if skipDirs[base] || rs.isTimestampDirName(base) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -121,7 +121,7 @@ func FilterDir(ctx context.Context, root string, rs *Ruleset, denier *Denier, op
 		if err != nil {
 			return nil
 		}
-		if underCategory(rel, skipDirs) {
+		if underCategory(rel, skipDirs) || underAnyTimestampFolder(rel, rs) {
 			return nil
 		}
 		fi, err := d.Info()
@@ -152,17 +152,20 @@ func FilterDir(ctx context.Context, root string, rs *Ruleset, denier *Denier, op
 	if err := phaseDrop(ctx, items, rs, denier, opts.ClassMover, opts.Exif, workers, rep, dropped, opts.OnDropProgress); err != nil {
 		return rep, err
 	}
-	if opts.Classifier == nil || !rs.HasClassify || opts.ClassMover == nil {
-		return rep, nil
-	}
 
-	var survivors []walkItem
-	for _, it := range items {
-		if !dropped[it.rel] {
-			survivors = append(survivors, it)
+	if opts.Classifier != nil && rs.HasClassify && opts.ClassMover != nil {
+		var survivors []walkItem
+		for _, it := range items {
+			if !dropped[it.rel] {
+				survivors = append(survivors, it)
+			}
+		}
+		if err := phaseClassify(ctx, survivors, rs, opts, workers, rep); err != nil {
+			return rep, err
 		}
 	}
-	if err := phaseClassify(ctx, survivors, rs, opts, workers, rep); err != nil {
+
+	if err := phaseGroupByTimestamp(ctx, abs, rs, denier, opts, rep); err != nil {
 		return rep, err
 	}
 	return rep, nil
@@ -174,6 +177,30 @@ func underCategory(rel string, cats map[string]bool) bool {
 	}
 	first, _, ok := strings.Cut(filepath.ToSlash(rel), "/")
 	return ok && cats[first]
+}
+
+func (rs *Ruleset) isTimestampDirName(name string) bool {
+	if rs == nil {
+		return false
+	}
+	for _, r := range rs.Rules {
+		if r.SubfolderRE != nil && r.SubfolderRE.MatchString(name) {
+			return true
+		}
+	}
+	return false
+}
+
+func underAnyTimestampFolder(rel string, rs *Ruleset) bool {
+	if rs == nil {
+		return false
+	}
+	for _, r := range rs.Rules {
+		if underTimestampFolder(rel, r.SubfolderRE) {
+			return true
+		}
+	}
+	return false
 }
 
 func phaseDrop(ctx context.Context, items []walkItem, rs *Ruleset, denier *Denier, mover *ClassMover, exif ExifLoader, workers int, rep *DirReport, dropped map[string]bool, onProgress func(done, total int64)) error {
@@ -230,7 +257,20 @@ func phaseDrop(ctx context.Context, items []walkItem, rs *Ruleset, denier *Denie
 					if len(dec.Tags) > 0 {
 						tag = dec.Tags[len(dec.Tags)-1]
 					}
-					_, toRel, err := mover.Move(it.path, it.rel, dec.Rule, dec.Rule, ActionMove, tag, it.size)
+					inSub := false
+					for _, rule := range rs.Rules {
+						if rule.Name == dec.Rule {
+							inSub = rule.LocationSet
+							break
+						}
+					}
+					var toRel string
+					var err error
+					if inSub {
+						_, toRel, err = mover.MoveInSublocation(it.path, it.rel, dec.Rule, dec.Rule, ActionMove, tag, it.size)
+					} else {
+						_, toRel, err = mover.Move(it.path, it.rel, dec.Rule, dec.Rule, ActionMove, tag, it.size)
+					}
 					if err != nil {
 						ch <- result{err: err}
 						continue
@@ -371,6 +411,9 @@ func classifyOne(ctx context.Context, it walkItem, rs *Ruleset, opts DirOpts) (*
 		if r.Action != ActionClassify {
 			continue
 		}
+		if !r.Covers(it.rel) {
+			continue
+		}
 		if !r.Match(info) {
 			continue
 		}
@@ -387,7 +430,12 @@ func classifyOne(ctx context.Context, it walkItem, rs *Ruleset, opts DirOpts) (*
 		if label == "" {
 			continue
 		}
-		_, toRel, err := opts.ClassMover.Move(it.path, it.rel, r.Name, label, ActionClassify, label, it.size)
+		var toRel string
+		if r.LocationSet {
+			_, toRel, err = opts.ClassMover.MoveInSublocation(it.path, it.rel, r.Name, label, ActionClassify, label, it.size)
+		} else {
+			_, toRel, err = opts.ClassMover.Move(it.path, it.rel, r.Name, label, ActionClassify, label, it.size)
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -1,0 +1,16 @@
+version: 1
+default: accept
+
+# After other rules have moved screenshots/junk into subfolders, group remaining
+# root-level photos into continuous-run folders named by run start date.
+# Undo with: plr filter --dir TARGET --flatten
+# Or re-materialize flat: plr apply --db plr.db --target NEW_DIR
+rules:
+  - name: by-run
+    from: .
+    recursive: false
+    match: { format: [jpeg, png, heic, webp] }
+    action: move
+    group_by_timestamp:
+      gap: 7d
+      subfolder_name: "YYYY-MM-DD"

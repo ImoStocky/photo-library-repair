@@ -343,6 +343,90 @@ func TestApplyNoEXIFSkipsWriting(t *testing.T) {
 	}
 }
 
+func TestApplyLibraryFileModeIgnoresSourceMode(t *testing.T) {
+	s, srcDir, sid := newStore(t)
+	src := addFile(t, srcDir, "secret.jpg", testimg.JPEG(testimg.Textured(32, 24, 3), 90))
+	if err := os.Chmod(src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	addImage(t, s, sid, "secret.jpg", "secret.jpg", "sec", "jpeg", 100)
+	if err := s.SaveGroup(store.Group{ID: 1, Status: group.StatusSingleton, PixelImageID: "sec", CaptureInstant: instant, StoredName: "secret.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+
+	target := t.TempDir()
+	if _, err := Apply(s, Options{Target: target, NoEXIF: true}); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(target, "secret.jpg")
+	fi, err := os.Stat(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != DefaultFileMode {
+		t.Fatalf("library mode = %o, want %o", got, DefaultFileMode)
+	}
+	sfi, err := os.Stat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sfi.Mode().Perm(); got != 0o600 {
+		t.Fatalf("source mode changed to %o, want 0600 left alone", got)
+	}
+
+	// Re-apply should repair a library file that somehow became 0600.
+	if err := os.Chmod(out, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Apply(s, Options{Target: target, NoEXIF: true}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err = os.Stat(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != DefaultFileMode {
+		t.Fatalf("re-apply library mode = %o, want %o", got, DefaultFileMode)
+	}
+}
+
+func TestApplyLibrarySubdirIsExecutable(t *testing.T) {
+	s, srcDir, sid := newStore(t)
+	sub := filepath.Join(srcDir, "nested")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	addFile(t, srcDir, filepath.Join("nested", "a.jpg"), testimg.JPEG(testimg.Textured(32, 24, 2), 90))
+	addImage(t, s, sid, "nested/a.jpg", "a.jpg", "n", "jpeg", 100)
+	if err := s.SaveGroup(store.Group{ID: 1, Status: group.StatusSingleton, PixelImageID: "n", CaptureInstant: instant, StoredName: "shot/a.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	target := t.TempDir()
+	// Pre-create a non-executable parent to simulate chmod -R 0644 damage.
+	bad := filepath.Join(target, "shot")
+	if err := os.MkdirAll(bad, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Apply(s, Options{Target: target, NoEXIF: true}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got&0o111 == 0 {
+		t.Fatalf("library subdir mode = %o, want executable bits", got)
+	}
+	out := filepath.Join(bad, "a.jpg")
+	fi, err = os.Stat(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != DefaultFileMode {
+		t.Fatalf("library file mode = %o, want %o", got, DefaultFileMode)
+	}
+}
+
 func TestApplyPNGCopiedWithoutEXIF(t *testing.T) {
 	s, srcDir, sid := newStore(t)
 	addFile(t, srcDir, "p.png", testimg.PNG(testimg.Textured(32, 24, 1)))

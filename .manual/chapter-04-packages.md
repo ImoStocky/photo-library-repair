@@ -32,15 +32,17 @@ go.mod  (module photo-library-repair)
 main.go                  // os.Exit(cli.Run(...))
 
 internal/
-  cli/                   // all commands (scan/group/plan/apply/build/report/selftest)
+  cli/                   // all commands (scan/group/plan/apply/offset/build/report/selftest)
   ingest/                // S1 scan
   phash/                 // S2 DCT (was design's hash/)
   fingerprint/           // decode + orient + call phash + EXIF facts
   group/                 // S3 Aggregate + S5 ResolveGroup (combined)
+  offset/                // non-persistent capture offset / timezone rules
   meta/                  // pure-Go JPEG EXIF read
   exifwrite/             // pure-Go JPEG EXIF write
   store/                 // SQLite sources/images/groups
   apply/                 // copy + write EXIF
+  filter/                // firewall + classify + location + group_by_timestamp move
   kronk/                 // Kronk decision-model resolver (plan --ai)
   selftest/              // built-in parity checks
   testimg/               // synthetic JPEG helpers for tests

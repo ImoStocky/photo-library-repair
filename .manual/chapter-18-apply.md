@@ -72,7 +72,13 @@ func Apply(ctx context.Context, s *Store, resultDir string, move, dryRun bool) e
 
 ```text
 plr apply --target DIR [--dry-run] [--no-exif] [--move] [--db PATH]
+          [--filter-rules PATH] [--offset-rules PATH] [--denied-dir PATH]
 ```
+
+`--offset-rules` overlays effective capture EXIF for apply-time filter
+matching only; plan capture written onto copies comes from `groups` (run
+`plr plan --offset-rules` so those rows hold the corrected times). Raw
+`images.exif_*` are never mutated. See [chapter 01](chapter-01-goals-and-status.md#capture-time-offset-non-persistent).
 
 Product verb: **materialize** (the CLI stays `plr apply`; *amalgamate*
 was the old doc name, renamed 2026-11-04). `plr build` runs

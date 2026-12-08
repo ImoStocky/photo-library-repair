@@ -59,6 +59,21 @@ func (rs *Ruleset) ApplyStoreFields(name, relPath, sourcePath, camera, capture, 
 	return r.Wall, r.Offset
 }
 
+// EffectiveCapture is the plan-facing transform: wall, zone, unix instant.
+// ok is false when there is no parsable capture (empty raw capture, or
+// unparseable wall after rules). Rules never invent a capture from nothing.
+func (rs *Ruleset) EffectiveCapture(s Subject) (wall, zone string, instant int64, ok bool) {
+	r := rs.Effective(s)
+	if r.Wall == "" {
+		return "", r.Offset, 0, false
+	}
+	t, parsed := parseCapture(r.Wall, r.Offset)
+	if !parsed {
+		return r.Wall, r.Offset, 0, false
+	}
+	return r.Wall, r.Offset, t.Unix(), true
+}
+
 func shiftWall(wall, zone string, by time.Duration) (string, bool) {
 	instant, ok := parseCapture(wall, zone)
 	if !ok {

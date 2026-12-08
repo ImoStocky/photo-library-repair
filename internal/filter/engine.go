@@ -16,12 +16,16 @@ type ExplainStep struct {
 }
 
 // Evaluate applies first-match-wins rules; tag is non-terminal.
+// Classify and move+group_by_timestamp are deferred (non-terminal here).
 func (rs *Ruleset) Evaluate(info *ImageInfo) Decision {
 	if rs == nil {
 		return Decision{Action: ActionAccept, Rule: DefaultRuleName}
 	}
 	var tags []string
 	for _, r := range rs.Rules {
+		if info != nil && !r.Covers(info.RelPath) {
+			continue
+		}
 		if !r.Match(info) {
 			continue
 		}
@@ -33,6 +37,10 @@ func (rs *Ruleset) Evaluate(info *ImageInfo) Decision {
 			// Model I/O lives in FilterDir's classify phase; sync Evaluate continues.
 			continue
 		case ActionMove:
+			if r.GroupByTimestamp {
+				// Set-based relocate runs in phaseGroupByTimestamp.
+				continue
+			}
 			tags = append(tags, r.Tag)
 			return Decision{Action: ActionMove, Rule: r.Name, Tags: tags}
 		case ActionAccept, ActionDrop:
@@ -51,8 +59,14 @@ func (rs *Ruleset) Explain(info *ImageInfo) (Decision, []ExplainStep) {
 	var tags []string
 	var steps []ExplainStep
 	for _, r := range rs.Rules {
-		matched := r.Match(info)
+		covered := info == nil || r.Covers(info.RelPath)
+		matched := covered && r.Match(info)
 		step := ExplainStep{Rule: r.Name, Matched: matched, Action: r.Action}
+		if !covered {
+			step.Detail = "outside from/recursive"
+			steps = append(steps, step)
+			continue
+		}
 		if matched {
 			switch r.Action {
 			case ActionTag:
@@ -65,6 +79,11 @@ func (rs *Ruleset) Explain(info *ImageInfo) (Decision, []ExplainStep) {
 				steps = append(steps, step)
 				continue
 			case ActionMove:
+				if r.GroupByTimestamp {
+					step.Detail = "group_by_timestamp (deferred)"
+					steps = append(steps, step)
+					continue
+				}
 				tags = append(tags, r.Tag)
 				step.Detail = "tag=" + r.Tag + " move=" + r.Name
 				steps = append(steps, step)

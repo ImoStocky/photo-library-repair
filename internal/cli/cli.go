@@ -104,8 +104,7 @@ Usage:
                [--same-image-window DUR] [--offset-rules PATH] [--db PATH]
   plr plan     [--ai] [--model SOURCE] [--offset-rules PATH] [--db PATH]
   plr apply    --target DIR [--dry-run] [--no-exif] [--move] [--strict] [--db PATH]
-               [--filter-rules PATH] [--offset-rules PATH]
-               [--denied-dir PATH]
+               [--filter-rules PATH] [--offset-rules PATH] [--denied-dir PATH]
   plr offset   --rules PATH [--db PATH] [--explain]
   plr filter   --dir DIR --filter-rules PATH [--denied-dir PATH] [--dry-run]
                [--db PATH] [--explain FILE] [--workers N] [--limit N]
@@ -437,7 +436,7 @@ func runFilter(args []string) int {
 	dryRun := fs.Bool("dry-run", false, "print planned drops/classify without moving files")
 	db := fs.String("db", "plr.db", "SQLite library whose apply ledger is updated for moves")
 	explain := fs.String("explain", "", "print per-rule match detail for one file and exit")
-	flatten := fs.Bool("flatten", false, "restore classified files to flat pre-classify paths (classify-manifest.jsonl)")
+	flatten := fs.Bool("flatten", false, "restore classify/move/group_by_timestamp files via classify-manifest.jsonl")
 	restoreDenied := fs.Bool("denied", false, "restore dropped files from denied-dir/manifest.jsonl")
 	workers := fs.Int("workers", 4, "parallel filter/classify workers (also classify batch size)")
 	limit := fs.Int("limit", 0, "max images to process after walk (0 = all)")
@@ -487,7 +486,7 @@ func runFilter(args []string) int {
 	var exifLoad filter.ExifLoader
 	// Classify sidecars need Make/Model/GPS/etc.; match rules alone may not
 	// set NeedsEXIF (e.g. content-type.yaml matches on format only).
-	if rs.NeedsEXIF || (rs.HasClassify && !*noModel) {
+	if rs.NeedsEXIF || rs.HasGroupByTimestamp || (rs.HasClassify && !*noModel) {
 		exifLoad = filterExifLoader(tool)
 	}
 
@@ -505,7 +504,7 @@ func runFilter(args []string) int {
 
 	ctx := context.Background()
 	var classProg *progress.Reporter
-	if rs.HasMove || (rs.HasClassify && !*noModel) {
+	if rs.HasMove || rs.HasGroupByTimestamp || (rs.HasClassify && !*noModel) {
 		opts.ClassMover = &filter.ClassMover{Root: *dir, DryRun: *dryRun, Out: out}
 		defer opts.ClassMover.Close()
 	}

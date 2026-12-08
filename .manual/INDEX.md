@@ -27,6 +27,7 @@ target). Full text: [`_archive/go-design-draft.md`](_archive/go-design-draft.md)
 | Incremental merge into a library | [16 — Merge (S6)](chapter-16-merge.md) |
 | SQLite schema / commit model | [17 — Store (S7)](chapter-17-store.md) |
 | Materialize (`apply`) | [18 — Apply / materialize](chapter-18-apply.md) |
+| Camera clock offset (non-persistent) | [01 — Capture-time offset section](chapter-01-goals-and-status.md#capture-time-offset-non-persistent) |
 | gRPC / jobs / thin CLI (old draft) | [19 — Server/Client (S9)](chapter-19-server-client.md) |
 
 [`chapter-20-developer-guide.md`](chapter-20-developer-guide.md) is Kronk

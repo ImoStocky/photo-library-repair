@@ -7,9 +7,12 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -30,13 +33,14 @@ var ruleNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 
 // Ruleset is a compiled, read-only filter configuration.
 type Ruleset struct {
-	Default     string // accept | drop
-	Model       string // Kronk vision model source for classify (optional)
-	Mmproj      string // optional vision projector GGUF path
-	Rules       []compiledRule
-	NeedsEXIF   bool
-	HasClassify bool
-	HasMove     bool
+	Default             string // accept | drop
+	Model               string // Kronk vision model source for classify (optional)
+	Mmproj              string // optional vision projector GGUF path
+	Rules               []compiledRule
+	NeedsEXIF           bool
+	HasClassify         bool
+	HasMove             bool
+	HasGroupByTimestamp bool
 }
 
 type compiledRule struct {
@@ -48,6 +52,19 @@ type compiledRule struct {
 	Labels     []string          // stable category keys for prompting
 	Match      Matcher
 	Line       int
+
+	// Location scoping (optional). LocationSet false preserves legacy
+	// whole-library walk behavior for the rule.
+	LocationSet bool
+	From        string // relative to library root; "." = root
+	Recursive   bool
+
+	// GroupByTimestamp is set for action move with a group_by_timestamp block.
+	// Those moves are deferred and run as a set-based phase.
+	GroupByTimestamp bool
+	Gap              time.Duration
+	SubfolderName    string // conventional format, e.g. YYYY-MM-DD
+	SubfolderRE      *regexp.Regexp
 }
 
 // raw document shapes for KnownFields decoding.
@@ -60,11 +77,14 @@ type rawDoc struct {
 }
 
 type rawRule struct {
-	Name     string       `yaml:"name"`
-	Match    Match        `yaml:"match"`
-	Action   string       `yaml:"action"`
-	Tag      string       `yaml:"tag"`
-	Classify *rawClassify `yaml:"classify"`
+	Name             string               `yaml:"name"`
+	Match            Match                `yaml:"match"`
+	Action           string               `yaml:"action"`
+	Tag              string               `yaml:"tag"`
+	Classify         *rawClassify         `yaml:"classify"`
+	From             *string              `yaml:"from"`
+	Recursive        *bool                `yaml:"recursive"`
+	GroupByTimestamp *rawGroupByTimestamp `yaml:"group_by_timestamp"`
 }
 
 type rawClassify struct {
@@ -72,6 +92,11 @@ type rawClassify struct {
 	Mmproj     string            `yaml:"mmproj"` // optional; same as top-level mmproj
 	Prompt     string            `yaml:"prompt"`
 	Categories map[string]string `yaml:"categories"`
+}
+
+type rawGroupByTimestamp struct {
+	Gap           string `yaml:"gap"`
+	SubfolderName string `yaml:"subfolder_name"`
 }
 
 // Match is a recursive boolean expression over image conditions.
@@ -198,6 +223,9 @@ func compileDoc(doc rawDoc) (*Ruleset, error) {
 			return nil, fmt.Errorf("filter rules: rule %q: action is required", r.Name)
 		}
 		cr := compiledRule{Name: r.Name, Action: action, Tag: r.Tag, Line: line}
+		if err := applyLocation(&cr, r); err != nil {
+			return nil, err
+		}
 		switch action {
 		case ActionAccept, ActionDrop:
 			if r.Tag != "" {
@@ -206,12 +234,18 @@ func compileDoc(doc rawDoc) (*Ruleset, error) {
 			if r.Classify != nil {
 				return nil, fmt.Errorf("filter rules: rule %q: classify is only valid with action classify", r.Name)
 			}
+			if r.GroupByTimestamp != nil {
+				return nil, fmt.Errorf("filter rules: rule %q: group_by_timestamp is only valid with action move", r.Name)
+			}
 		case ActionTag:
 			if r.Tag == "" {
 				return nil, fmt.Errorf("filter rules: rule %q: tag action requires tag", r.Name)
 			}
 			if r.Classify != nil {
 				return nil, fmt.Errorf("filter rules: rule %q: classify is only valid with action classify", r.Name)
+			}
+			if r.GroupByTimestamp != nil {
+				return nil, fmt.Errorf("filter rules: rule %q: group_by_timestamp is only valid with action move", r.Name)
 			}
 		case ActionMove:
 			// A move files the image into <rule>/ and records a tag.
@@ -222,10 +256,26 @@ func compileDoc(doc rawDoc) (*Ruleset, error) {
 			if cr.Tag == "" {
 				cr.Tag = r.Name
 			}
+			if r.GroupByTimestamp != nil {
+				if err := applyGroupByTimestamp(&cr, r.Name, r.GroupByTimestamp); err != nil {
+					return nil, err
+				}
+				rs.HasGroupByTimestamp = true
+				rs.NeedsEXIF = true
+				// Default location for timestamp moves: root-direct keepers.
+				if !cr.LocationSet {
+					cr.LocationSet = true
+					cr.From = "."
+					cr.Recursive = false
+				}
+			}
 			rs.HasMove = true
 		case ActionClassify:
 			if r.Tag != "" {
 				return nil, fmt.Errorf("filter rules: rule %q: tag is only valid with action tag", r.Name)
+			}
+			if r.GroupByTimestamp != nil {
+				return nil, fmt.Errorf("filter rules: rule %q: group_by_timestamp is only valid with action move", r.Name)
 			}
 			if r.Classify == nil {
 				return nil, fmt.Errorf("filter rules: rule %q: classify action requires classify block", r.Name)
@@ -313,14 +363,15 @@ func ResolveVisionModel(cliModel, cliMmproj string, rs *Ruleset, fallback string
 }
 
 // CategoryDirs returns folder names a walk should skip: classify labels
-// and move-action rule names. Moved files already sit in the rule folder.
+// and plain move-action rule names. Timestamp-grouped moves use dynamic
+// date folders (skipped via SubfolderRE instead).
 func (rs *Ruleset) CategoryDirs() map[string]bool {
 	if rs == nil {
 		return nil
 	}
 	out := map[string]bool{}
 	for _, r := range rs.Rules {
-		if r.Action == ActionMove {
+		if r.Action == ActionMove && !r.GroupByTimestamp {
 			out[r.Name] = true
 		}
 		for label := range r.Categories {
@@ -328,4 +379,106 @@ func (rs *Ruleset) CategoryDirs() map[string]bool {
 		}
 	}
 	return out
+}
+
+func applyLocation(cr *compiledRule, r rawRule) error {
+	if r.From == nil && r.Recursive == nil {
+		return nil
+	}
+	cr.LocationSet = true
+	from := "."
+	if r.From != nil {
+		from = strings.TrimSpace(*r.From)
+	}
+	if from == "" {
+		from = "."
+	}
+	clean := filepath.ToSlash(filepath.Clean(from))
+	if clean == ".." || strings.HasPrefix(clean, "../") || filepath.IsAbs(from) {
+		return fmt.Errorf("filter rules: rule %q: from must be a clean relative path", r.Name)
+	}
+	cr.From = clean
+	if r.Recursive != nil {
+		cr.Recursive = *r.Recursive
+	}
+	// group_by_timestamp defaults recursive false when only from is set.
+	return nil
+}
+
+func applyGroupByTimestamp(cr *compiledRule, name string, raw *rawGroupByTimestamp) error {
+	gap, err := parseGapDuration(raw.Gap)
+	if err != nil {
+		return fmt.Errorf("filter rules: rule %q: group_by_timestamp.gap: %w", name, err)
+	}
+	sub := strings.TrimSpace(raw.SubfolderName)
+	if sub == "" {
+		sub = DefaultSubfolderName
+	}
+	if err := ValidateTimeFormat(sub); err != nil {
+		return fmt.Errorf("filter rules: rule %q: group_by_timestamp.subfolder_name: %w", name, err)
+	}
+	re, err := subfolderNameRegexp(sub)
+	if err != nil {
+		return fmt.Errorf("filter rules: rule %q: group_by_timestamp.subfolder_name: %w", name, err)
+	}
+	cr.GroupByTimestamp = true
+	cr.Gap = gap
+	cr.SubfolderName = normalizeTimeFormat(sub)
+	cr.SubfolderRE = re
+	return nil
+}
+
+func parseGapDuration(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 7 * 24 * time.Hour, nil
+	}
+	if before, ok := strings.CutSuffix(s, "d"); ok {
+		n, err := strconv.ParseFloat(before, 64)
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("invalid duration %q", s)
+		}
+		return time.Duration(n * 24 * float64(time.Hour)), nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, err
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	return d, nil
+}
+
+// Covers reports whether rel (library-relative slash path) is in this rule's
+// from/recursive scope. Rules without LocationSet cover the whole library.
+func (r compiledRule) Covers(rel string) bool {
+	if !r.LocationSet {
+		return true
+	}
+	rel = filepath.ToSlash(filepath.Clean(rel))
+	if rel == "." {
+		return false
+	}
+	from := r.From
+	if from == "." || from == "" {
+		if !r.Recursive {
+			return !strings.Contains(rel, "/")
+		}
+		return true
+	}
+	prefix := from + "/"
+	if rel != from && !strings.HasPrefix(rel, prefix) {
+		return false
+	}
+	rest := rel
+	if after, ok := strings.CutPrefix(rel, prefix); ok {
+		rest = after
+	} else {
+		return false // from itself is a directory, not a file path
+	}
+	if !r.Recursive {
+		return rest != "" && !strings.Contains(rest, "/")
+	}
+	return rest != ""
 }
